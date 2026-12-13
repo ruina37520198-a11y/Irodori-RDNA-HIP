@@ -1,0 +1,39 @@
+{
+  "engine": "rdna_irodori.exe",
+  "version": "v1.0",
+  "binary_bytes": 2337280,
+  "rird_bytes": 2473443712,
+  "rdac_bytes": 370809092,
+  "portable_zip_bytes": 224736474,
+  "archs": [
+    "gfx1200",
+    "gfx1201",
+    "gfx1100",
+    "gfx1101",
+    "gfx1102",
+    "gfx1103"
+  ],
+  "hardware_verified": [
+    "gfx1201 (AMD Radeon RX 9070, Windows WDDM ROCm 10.2)"
+  ],
+  "zero_spill_audit": "PASS (52 kernels, VGPR_Spill=0, SGPR_Spill=0 across all 6 archs; RDNA 4 max VGPR=130/SGPR=68, RDNA 3 max VGPR=165/SGPR=66)",
+  "gold_verify": {
+    "passes": "11/11",
+    "dacvae_encode_snr_db": 98.77,
+    "modernbert_text_snr_db": 71.36,
+    "dit_step0_snr_db": 65.14,
+    "dit_40step_cfg_snr_db": 47.65,
+    "dacvae_decode_snr_db": 114.24,
+    "warm_total_ms": 655.7,
+    "audio_sec": 13.84,
+    "warm_rtf": 0.047,
+    "dedicated_vram_mib_cpu_encoders": 1798.7
+  },
+  "http_vs_cli_byte_identical": true,
+  "sha256": {
+    "rdna_irodori.exe": "4c4d6133a3f400b576c2c620d721798603bc5776eec8312480f158593e526d48",
+    "Irodori_v5_Small_RDNA_F16.rird": "0be6f0eaad5f3df3103bb1fc07ae62fa7672225cfeb26041904262a062e2a390",
+    "Semantic_DACVAE_JA_32d_F32.rdac": "83ed1ee5a559a3e31e08e741e71772eb6fa8204f9224f2c37d9a3aeda034abc8",
+    "rdna_irodori-v1.0-win64-rocm10.2-gfx1201.zip": "ef7883ce4c011ed21b3ec43b2ae3875db70e6672bb9e83a3ce1ea4af0ef5c27c"
+  }
+}

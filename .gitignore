@@ -1,0 +1,11 @@
+out/
+gold/
+models/
+*.exe
+*.obj
+*.rird
+*.rdac
+*.wav
+*.zip
+__pycache__/
+*.pyc
