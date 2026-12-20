@@ -1,10 +1,13 @@
 out/
 gold/
 models/
+weights/
 *.exe
 *.obj
 *.rird
 *.rdac
+*.icpu
+*.ilfm
 *.wav
 *.zip
 __pycache__/

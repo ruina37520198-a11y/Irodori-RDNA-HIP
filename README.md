@@ -1,8 +1,10 @@
-# Irodori-RDNA-HIP (`v1.0`)
+# Irodori-RDNA-HIP (`v1.0` GPU + `v2.2` Pure-CPU DualCodec)
 
-> Standalone native **AMD RDNA 4 / RDNA 3 HIP** inference engine (`rdna_irodori.exe`) for **[Aratako/Irodori-TTS-v5-Small](https://huggingface.co/Aratako/Irodori-TTS-v5-Small)** (48 kHz expressive Japanese TTS) + 100% native FP32 **[Semantic-DACVAE-Japanese-32dim](https://huggingface.co/Aratako/Semantic-DACVAE-Japanese-32dim)**, zero Python runtime dependency, **`~1.80 GiB` Dedicated VRAM** under `--cpu-encoders` (AVX-512 / AVX2 ModernBERT offload), dynamic Host-RAM PEFT LoRA hot-scaling (`0 MiB` permanent LoRA VRAM), and streaming OpenAI-compatible HTTP server.
+> Standalone native **AMD RDNA 4 / RDNA 3 HIP** (`rdna_irodori.exe`) **and** **Universal Multi-ISA Pure-CPU** (`irodori_cpu.exe`, **0 MiB GPU VRAM**, zero external DLLs) inference engines for **[Aratako/Irodori-TTS-v5-Small](https://huggingface.co/Aratako/Irodori-TTS-v5-Small)** / **[Irodori-TTS-v5-Small-MF](https://huggingface.co/Aratako/Irodori-TTS-v5-Small-MF)** (4-step MeanFlow), **[Semantic-DACVAE-Japanese-32dim](https://huggingface.co/Aratako/Semantic-DACVAE-Japanese-32dim)** (48 kHz), and **[Semantic-DACVAE-Japanese-32dim-Fast-Decoder](https://huggingface.co/Aratako/Semantic-DACVAE-Japanese-32dim-Fast-Decoder)** (24 kHz). Zero Python runtime dependency, OpenAI-compatible non-blocking HTTP API.
 >
-> **繁體中文簡介**：專為 AMD RDNA 4 / RDNA 3 GPU（Windows ROCm 10.2 HIP）打造的 **Irodori-TTS v5-Small（48 kHz 日文表現力語音合成）** 獨立原生推論引擎。免 Python 執行環境，採用無損 F16 混合精度 `.rird`＋100% FP32 `.rdac` 聲碼器容器；開啟 `--cpu-encoders` 在 RX 9070 上僅佔 **`~1.80 GiB` 獨立顯存**，並支援 Host-RAM 動態 PEFT LoRA 熱調整、`[...]`／`<whisper>` 等表現力標籤與串流 OpenAI 相容 HTTP API。
+> **繁體中文簡介**：本倉庫同時收錄兩套免 Python 執行環境的 **Irodori-TTS v5-Small 日文表現力語音合成**原生推論引擎：
+> 1. **GPU 版（`rdna_irodori.exe` v1.0，AMD RDNA 4 / RDNA 3 Windows ROCm 10.2 HIP）**：無損 F16 `.rird`＋100% FP32 48 kHz `.rdac`，開啟 `--cpu-encoders` 在 RX 9070 上僅佔 **`~1.80 GiB` 獨立顯存**，支援 Host-RAM 動態 PEFT LoRA 熱調整。
+> 2. **純 CPU 雙解碼器版（`irodori_cpu.exe` v2.2 DualCodec，0 MiB GPU VRAM、零外部 DLL）**：支援 5 層 x86-64 ISA 嚴格隔離（`AVX512_FULL` → `SCALAR`）、4 步 MeanFlow（INT8 DiT / BF16）與單一統一權重容器 `Irodori_DualCodec_F32.ilfm`，可於 CLI 與單次 HTTP 請求動態免重載切換 **`fast24k`（24 kHz，最高 `57.3× RT`）** 與 **`dacvae48k`（48 kHz 原生音質，`7.2× RT`）**。
 
 ---
 
@@ -10,13 +12,78 @@
 
 | Resource | Link | What's Inside |
 |---|---|---|
-| **Pre-Packed Weights & Portable Binary (Hugging Face)** | [`Roland2531/Irodori-TTS-v5-Small-RDNA-HIP`](https://huggingface.co/Roland2531/Irodori-TTS-v5-Small-RDNA-HIP) | Lossless mixed-precision F16 **`Irodori_v5_Small_RDNA_F16.rird`** (`2.30 GiB`) + 100% FP32 **`Semantic_DACVAE_JA_32d_F32.rdac`** (`353.6 MiB`) + `bin/rdna_irodori.exe` + self-contained Windows ROCm 10.2 portable ZIP + `SHA256SUMS.txt` |
-| **Prebuilt Windows Release (GitHub Releases)** | [`Irodori-RDNA-HIP v1.0`](https://github.com/ruina37520198-a11y/Irodori-RDNA-HIP/releases/latest) | Self-contained `rdna_irodori-v1.0-win64-rocm10.2-gfx1201.zip` (6-arch fat binary `rdna_irodori.exe` + all 7 matched ROCm 10.2 DLLs + kernel libraries + AMD licenses) |
-| **Source Code & Packers (GitHub)** | [`ruina37520198-a11y/Irodori-RDNA-HIP`](https://github.com/ruina37520198-a11y/Irodori-RDNA-HIP) | Full HIP/C++20 source (`src/`), `.rird`/`.rdac` packers (`pack_irodori_rdna.py`, `pack_dacvae_rdna.py`), 6-arch zero-spill `build.ps1`, and FP32 PyTorch gold verification harness |
+| **Pre-Packed Weights & Portable Binaries (Hugging Face)** | [`Roland2531/Irodori-TTS-v5-Small-RDNA-HIP`](https://huggingface.co/Roland2531/Irodori-TTS-v5-Small-RDNA-HIP) | **GPU**: `Irodori_v5_Small_RDNA_F16.rird` (`2.30 GiB`) + `Semantic_DACVAE_JA_32d_F32.rdac` (`353.6 MiB`) + `bin/rdna_irodori.exe` + ROCm 10.2 portable ZIP<br>**CPU (`cpu/`)**: `Irodori_DualCodec_F32.ilfm` (`388.9 MiB`) + `Irodori_v5_Small_MF_INT8_DIT.icpu` (`2.04 GiB`) + `Irodori_v5_Small_MF_BF16.icpu` (`2.38 GiB`) + `irodori_cpu.exe` (`1.32 MiB`) + standalone ZIP |
+| **Pure-CPU DualCodec Release (GitHub Releases)** | [`Irodori-CPU v2.2 DualCodec`](https://github.com/ruina37520198-a11y/Irodori-RDNA-HIP/releases/tag/cpu-v2.2-dualcodec) | Standalone `irodori_cpu-v2.2-dualcodec-win64.zip` (`573.6 KiB`, **zero external DLLs**) + `start_api.ps1` + `SHA256SUMS.txt` |
+| **GPU RDNA 4/3 Release (GitHub Releases)** | [`Irodori-RDNA-HIP v1.0`](https://github.com/ruina37520198-a11y/Irodori-RDNA-HIP/releases/tag/v1.0) | Self-contained `rdna_irodori-v1.0-win64-rocm10.2-gfx1201.zip` (6-arch fat binary `rdna_irodori.exe` + all 7 matched ROCm 10.2 DLLs + kernel libraries + AMD licenses) |
+| **Source Code & Packers (GitHub)** | [`ruina37520198-a11y/Irodori-RDNA-HIP`](https://github.com/ruina37520198-a11y/Irodori-RDNA-HIP) | GPU HIP/C++20 source (`src/`), Pure-CPU multi-ISA C++20 source (`cpu/src/`), packers, build scripts, and FP32 PyTorch gold verification harnesses |
 
 ---
 
-## Key Architecture Highlights / 核心架構特色
+## Pure-CPU DualCodec Engine (`cpu/`, `irodori_cpu.exe` v2.2)
+
+See [`cpu/README.md`](cpu/README.md) for full CLI / HTTP documentation.
+
+### Highlights
+- **Unified Dual-Codec Container (`Irodori_DualCodec_F32.ilfm`, `388.91 MiB`, 100% FP32)**:
+  - Packs the shared 48 kHz Semantic-DACVAE reference encoder, the **24 kHz LFM Fast-Decoder (`fast24k`, 9.2M)**, and the **48 kHz Semantic-DACVAE decoder (`dacvae48k`, 84M)** into one 64-byte aligned mmap container (`flags=7`).
+  - **Zero-Fault Demand Paging**: When serving `fast24k`, the ~240 MiB 48 kHz DACVAE weight pages remain untouched on disk (`~1.25 GiB` RSS, `0 MiB` GPU VRAM).
+  - **Dynamic Switching Without Restart**: Choose `--decoder auto|fast24k|dacvae48k` on CLI/startup, or pass `"decoder": "fast24k"` / `"decoder": "dacvae48k"` per request to `POST /v1/audio/speech` (returns `X-Irodori-Decoder` & `X-Audio-Sample-Rate` headers; invalid names return HTTP `400`).
+- **4-Step MeanFlow Pre-Packed Containers (`.icpu`)**:
+  - `Irodori_v5_Small_MF_INT8_DIT.icpu` (`2.04 GiB`): W8A8 pre-packed DiT + BF16 ModernBERT/Speaker encoders (recommended default).
+  - `Irodori_v5_Small_MF_BF16.icpu` (`2.38 GiB`): Full BF16 pre-packed weights (maximum fidelity).
+- **5-Tier Strict ISA-Isolated Multi-TU Build (Zero External DLLs)**:
+  - Compiled into 6 separate translation units audited via `llvm-objdump` to guarantee **zero** illegal instructions on older x86-64 CPUs: `AVX512_FULL` → `AVX512_VNNI` → `AVX2_VNNI` (16 VEX `vpdpbusd`, 0 EVEX) → `AVX2_FMA` → `SCALAR`.
+  - Links **only** standard Windows system DLLs (`KERNEL32.dll`, `WS2_32.dll`, `Normaliz.dll`, `SHELL32.dll`).
+  - Full UTF-8 Windows paths (Chinese/Japanese), 8/16/24/32 PCM & 32f/64f WAV reference loader, physical/P-core auto-threading (`--threads 0`), and 8-slot style/voice + 4-slot speaker LRU caches.
+
+### Verified Pure-CPU Parity & Performance (AMD Ryzen 7 9800X3D, Windows 11 x64, 0 MiB VRAM)
+
+| Mode (`12 threads`, `9.96 s` warm `01_daily`) | Total Time (RT Speedup) | Decoder Time | Short (`2.60 s`) | Physical RAM (RSS) |
+|---|---:|---:|---:|---:|
+| **INT8 + `fast24k` (24 kHz, `AVX512_FULL`)** | **`173.9 ms` (`57.3× RT`)** | `17.3 ms` | **`68.0 ms`** | **`1255.0 MiB`** |
+| **INT8 + `dacvae48k` (48 kHz, `AVX512_FULL`)** | **`1390.4 ms` (`7.2× RT`)** | `1213.4 ms` | **`309.4 ms`** | `1468.0 MiB` |
+| **BF16 + `dacvae48k` (48 kHz, `AVX512_FULL`)** | **`1534.4 ms` (`6.5× RT`)** | `1272.8 ms` | — | `1759.9 MiB` |
+| **INT8 + `dacvae48k` (48 kHz, `AVX2_FMA`)** | `2421.8 ms` (`4.1× RT`) | `1846.6 ms` | — | — |
+| Reference: PyTorch CPU FP32 (48 kHz decode only, no watermark) | — | `2148.4 ms` | — | — |
+
+- **PyTorch FP32 Gold Parity (`--verify-gold`, `9.92 s`, `EXIT=0`)**:
+  - `LFM Fast-Decoder (24 kHz)`: **`113.88 dB`** (`AVX512_FULL`) / **`113.80 dB`** (`AVX2_FMA`), `max_abs = 0.000005`, `cos = 1.0000000`.
+  - `Semantic-DACVAE (48 kHz)`: **`117.03 dB`** (`AVX512_FULL` & `AVX2_FMA`), `max_abs = 0.000003`, `cos = 1.0000000` (1.77× faster than PyTorch CPU FP32).
+
+### Pure-CPU Quickstart (Windows x64)
+
+1. Extract `irodori_cpu-v2.2-dualcodec-win64.zip` from Releases.
+2. Download `cpu/Irodori_DualCodec_F32.ilfm` and `cpu/Irodori_v5_Small_MF_INT8_DIT.icpu` (and/or `_BF16.icpu`) from [`Roland2531/Irodori-TTS-v5-Small-RDNA-HIP`](https://huggingface.co/Roland2531/Irodori-TTS-v5-Small-RDNA-HIP) into `weights\`.
+3. Launch the non-blocking OpenAI-compatible HTTP server or run CLI synthesis:
+
+```powershell
+# Launch HTTP API (defaults to INT8 + fast24k; switchable per request!)
+.\start_api.ps1 -Model int8 -Decoder fast24k -RefWav .\ref_48k.wav
+
+# Dynamic per-request switching on the same server (24 kHz fast vs 48 kHz studio)
+curl http://127.0.0.1:8099/v1/audio/speech -H "Content-Type: application/json" `
+  -d '{"input":"指揮官、おかえりなさい！","decoder":"fast24k","seed":42}' --output fast_24k.wav
+curl http://127.0.0.1:8099/v1/audio/speech -H "Content-Type: application/json" `
+  -d '{"input":"指揮官、おかえりなさい！","decoder":"dacvae48k","seed":42}' --output studio_48k.wav
+```
+
+### Packing CPU Weights & Building from Source
+
+```powershell
+# Pack 4-step MeanFlow (.icpu) + DualCodec 24k/48k (.ilfm)
+python cpu\src\pack_irodori_cpu.py `
+  --mf-src path\to\Irodori-TTS-v5-Small-MF\model.safetensors `
+  --fast-src path\to\Semantic-DACVAE-Japanese-32dim-Fast-Decoder\weights.pth `
+  --dacvae-src path\to\Semantic-DACVAE-Japanese-32dim\weights.pth `
+  --out-dir .\weights
+
+# Build 6-TU ISA-isolated binary + automated objdump ISA & DLL audits (LLVM clang++ + VS C++ Build Tools)
+powershell -NoProfile -ExecutionPolicy Bypass -File cpu\src\build.ps1
+```
+
+---
+
+## GPU Engine: Key Architecture Highlights (`src/`, `rdna_irodori.exe` v1.0)
 
 - **Lossless Mixed-Precision `.rird` + Sacred 100% FP32 `.rdac` Vocoder**:
   - `Irodori_v5_Small_RDNA_F16.rird` embeds the binary Unigram tokenizer (`102,414` vocab incl. all 14 verbatim scoped tags: `<whisper>`, `<emphasis>`, `<soft>`, `<fast>`, `<slow>`, `<stress>`, `<forceful>` and closers), converts only large 2D Transformer matrices (`rows*cols >= 4096`) to FP16, and keeps all 1D norms/biases, conditioning MLPs, AdaLN projections, projectors, and `duration_predictor` heads in native **FP32**.
@@ -33,12 +100,15 @@
 
 ## Hardware Verification Scope / 硬體實測範圍
 
-- **Hardware-verified**: **AMD Radeon RX 9070 (`gfx1201`)** on Windows 11 x64 WDDM + ROCm 10.2.
-- **Compile & Zero-Spill ISA-audited only** (not physically hardware-tested): `gfx1200` (RDNA 4) and `gfx1100`, `gfx1101`, `gfx1102`, `gfx1103` (RDNA 3) — all 6 architectures pass `build.ps1 -AuditArchs` with **`52/52` kernels, `VGPR_Spill = 0`, `SGPR_Spill = 0`**.
+- **GPU Engine (`rdna_irodori.exe`)**:
+  - **Hardware-verified**: **AMD Radeon RX 9070 (`gfx1201`)** on Windows 11 x64 WDDM + ROCm 10.2.
+  - **Compile & Zero-Spill ISA-audited only** (not physically hardware-tested): `gfx1200` (RDNA 4) and `gfx1100`, `gfx1101`, `gfx1102`, `gfx1103` (RDNA 3) — all 6 architectures pass `build.ps1 -AuditArchs` with **`52/52` kernels, `VGPR_Spill = 0`, `SGPR_Spill = 0`**.
+- **Pure-CPU Engine (`irodori_cpu.exe`)**:
+  - **Hardware-verified**: **AMD Ryzen 7 9800X3D** on Windows 11 x64 across all 5 runtime ISA tiers (`AVX512_FULL`, `AVX512_VNNI`, `AVX2_VNNI`, `AVX2_FMA`, `SCALAR`) via `--isa` override + automated `llvm-objdump` per-TU instruction isolation audit.
 
 ---
 
-## Verified Accuracy & Speed (RX 9070 `gfx1201`, Windows ROCm 10.2)
+## Verified GPU Accuracy & Speed (RX 9070 `gfx1201`, Windows ROCm 10.2)
 
 ### Module-by-Module Parity vs PyTorch FP32 (`--verify-gold`, `11/11` PASS)
 
@@ -54,7 +124,7 @@
 
 ---
 
-## Quickstart (Windows x64) / 快速上手
+## GPU Quickstart (Windows x64) / GPU 版快速上手
 
 1. Extract `rdna_irodori-v1.0-win64-rocm10.2-gfx1201.zip` (zero external ROCm SDK installation required).
 2. Download `Irodori_v5_Small_RDNA_F16.rird` and `Semantic_DACVAE_JA_32d_F32.rdac` from [`Roland2531/Irodori-TTS-v5-Small-RDNA-HIP`](https://huggingface.co/Roland2531/Irodori-TTS-v5-Small-RDNA-HIP).
@@ -80,7 +150,7 @@
 
 ```bash
 # Call POST /v1/audio/speech
-curl http://127.0.0.1:9890/v1/audio/speech   -H "Content-Type: application/json"   -d '{
+curl http://127.0.0.1:9890/v1/audio/speech -H "Content-Type: application/json" -d '{
     "model": "Irodori-TTS-v5-Small",
     "voice": "default",
     "input": "[gentle, warm]おかえりなさい。今日も一日、本当にお疲れさまでした。",
@@ -93,7 +163,7 @@ curl http://127.0.0.1:9890/v1/audio/speech   -H "Content-Type: application/json"
 
 ---
 
-## Packing Weights & Building from Source / 打包權重與原始碼編譯
+## Packing GPU Weights & Building from Source
 
 ```powershell
 # Pack upstream Aratako/Irodori-TTS-v5-Small into .rird (lossless F16 mixed-precision)
@@ -116,4 +186,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File src\build.ps1 -RocmRoot "C:\
 ## License / 授權
 
 - Engine source code & packers: **MIT License** (see [`LICENSE`](LICENSE) and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)).
-- Upstream weights (`Aratako/Irodori-TTS-v5-Small` & `Aratako/Semantic-DACVAE-Japanese-32dim`): **MIT License**.
+- Upstream weights (`Aratako/Irodori-TTS-v5-Small`, `Aratako/Irodori-TTS-v5-Small-MF`, `Aratako/Semantic-DACVAE-Japanese-32dim`, `Aratako/Semantic-DACVAE-Japanese-32dim-Fast-Decoder`): **MIT License**.
