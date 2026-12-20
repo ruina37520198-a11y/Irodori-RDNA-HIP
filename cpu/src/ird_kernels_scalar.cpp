@@ -513,10 +513,67 @@ static void sdpa_f32_scalar(
     });
 }
 
+static void dit_qkv_rope_packk_scalar(
+        ThreadPool& pool,
+        const float* __restrict__ qkvg,
+        const float* __restrict__ q_norm,
+        const float* __restrict__ k_norm,
+        const float* __restrict__ rope_cos,
+        const float* __restrict__ rope_sin,
+        float* __restrict__ Q,
+        float* __restrict__ Kt_self_f32,
+        float* __restrict__ V_self,
+        int S, int HEADS) {
+    constexpr int HD = 64;
+    const int DIM    = HEADS * HD;
+    const int n_kb_s = (S + 15) / 16;
+    pool.parallel_for(HEADS, [&](int, int h0, int h1) {
+        float k_tmp[64];
+        for (int hh = h0; hh < h1; ++hh) {
+            float* Qh  = Q           + (size_t)hh * S * HD;
+            float* Kth = Kt_self_f32 + (size_t)hh * n_kb_s * HD * 16;
+            float* Vh  = V_self      + (size_t)hh * S * HD;
+            const float* qnw = q_norm + hh * HD;
+            const float* knw = k_norm + hh * HD;
+            const bool do_rope = (hh < (HEADS >> 1));
+            for (int kb = 0; kb < n_kb_s; ++kb) {
+                const int s0 = kb * 16, jn = std::min(16, S - s0);
+                float* kdst = Kth + (size_t)kb * HD * 16;
+                for (int j = 0; j < jn; ++j) {
+                    const int s = s0 + j;
+                    const float* row = qkvg + (size_t)s * (4 * DIM);
+                    float* dq = Qh + (size_t)s * HD;
+                    float* dv = Vh + (size_t)s * HD;
+                    rmsnorm_row_scalar(row + 0 * DIM + hh * HD, qnw, dq, HD, 1e-5f);
+                    rmsnorm_row_scalar(row + 1 * DIM + hh * HD, knw, k_tmp, HD, 1e-5f);
+                    std::memcpy(dv, row + 2 * DIM + hh * HD, HD * sizeof(float));
+                    for (int d = 0; d < HD; ++d) k_tmp[d] *= 0.125f;
+                    if (do_rope) {
+                        const float* cp = rope_cos + (size_t)s * 32;
+                        const float* sp = rope_sin + (size_t)s * 32;
+                        for (int k = 0; k < 32; ++k) {
+                            float c = cp[k], sn = sp[k];
+                            float qa = dq[2*k], qb = dq[2*k+1];
+                            dq[2*k] = qa * c - qb * sn; dq[2*k+1] = qa * sn + qb * c;
+                            float ka = k_tmp[2*k], kbv = k_tmp[2*k+1];
+                            k_tmp[2*k] = ka * c - kbv * sn; k_tmp[2*k+1] = ka * sn + kbv * c;
+                        }
+                    }
+                    for (int d = 0; d < HD; ++d) kdst[d * 16 + j] = k_tmp[d];
+                }
+                if (jn < 16) {
+                    for (int d = 0; d < HD; ++d)
+                        for (int j = jn; j < 16; ++j) kdst[d * 16 + j] = 0.0f;
+                }
+            }
+        }
+    });
+}
+
 static void sdpa_dit_zerocopy_gated_scalar(
         CpuOpsCtx& ops,
         const float* __restrict__ Q,
-        const float* __restrict__ K_self,
+        const float* __restrict__ Kt_self_f32,
         const float* __restrict__ V_self,
         const float* __restrict__ Kt_ctx_f32,
         const float* __restrict__ V_ctx,
@@ -525,15 +582,16 @@ static void sdpa_dit_zerocopy_gated_scalar(
         int Sq, int Sk_ctx, int H) {
     constexpr int HD = 64;
     const int D_out  = H * HD;
+    const int n_kb_s = (Sq + 15) / 16;
     const int n_kb_c = (Sk_ctx + 15) / 16;
 
     ops.pool.parallel_for(H, [&](int, int h0, int h1) {
         std::vector<float> s_self((size_t)Sq);
         std::vector<float> s_ctx((size_t)Sk_ctx);
         for (int h = h0; h < h1; ++h) {
-            const float* Qh  = Q      + (size_t)h * Sq * HD;
-            const float* Ks  = K_self + (size_t)h * Sq * HD;
-            const float* Vs  = V_self + (size_t)h * Sq * HD;
+            const float* Qh  = Q           + (size_t)h * Sq * HD;
+            const float* Kts = Kt_self_f32 + (size_t)h * n_kb_s * HD * 16;
+            const float* Vs  = V_self      + (size_t)h * Sq * HD;
             const float* Ktc = Kt_ctx_f32 ? (Kt_ctx_f32 + (size_t)h * n_kb_c * HD * 16) : nullptr;
             const float* Vc  = V_ctx      ? (V_ctx      + (size_t)h * Sk_ctx * HD) : nullptr;
 
@@ -541,12 +599,12 @@ static void sdpa_dit_zerocopy_gated_scalar(
                 const float* qi = Qh + (size_t)i * HD;
                 float mx = -1e30f;
                 for (int j = 0; j < Sq; ++j) {
-                    const float* kj = Ks + (size_t)j * HD;
+                    int kb = j / 16, jj = j % 16;
+                    const float* blk = Kts + (size_t)kb * HD * 16;
                     float dot = 0.0f;
-                    for (int d = 0; d < HD; ++d) dot += qi[d] * kj[d];
-                    float s = dot * 0.125f;
-                    s_self[(size_t)j] = s;
-                    if (s > mx) mx = s;
+                    for (int d = 0; d < HD; ++d) dot += qi[d] * blk[d * 16 + jj];
+                    s_self[(size_t)j] = dot;
+                    if (dot > mx) mx = dot;
                 }
                 if (Sk_ctx > 0 && Ktc) {
                     for (int j = 0; j < Sk_ctx; ++j) {
@@ -715,6 +773,7 @@ const KernelTable* get_kernels_scalar() {
         swiglu_fused_rows_scalar,
         geglu_erf_rows_scalar,
         sdpa_f32_scalar,
+        dit_qkv_rope_packk_scalar,
         sdpa_dit_zerocopy_gated_scalar,
         dit_apply_adaln_scalar,
         dit_fused_res_next_adaln_scalar,

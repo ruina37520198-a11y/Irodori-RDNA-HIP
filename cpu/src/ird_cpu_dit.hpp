@@ -55,7 +55,7 @@ struct MeanFlowDitCpu {
 
     // Persistent 64B-aligned workspaces (zero malloc/page-fault overhead across utterances!)
     // Notice ws_m13 is COMPLETELY GONE thanks to fused W13+SwiGLU!
-    mutable AlignedVec<float> ws_x, ws_h, ws_sub, ws_qkvg, ws_Q, ws_Ks, ws_Vs, ws_attn, ws_swi, ws_vel;
+    mutable AlignedVec<float> ws_x, ws_h, ws_sub, ws_qkvg, ws_Q, ws_Vs, ws_attn, ws_swi, ws_vel;
     mutable AlignedVec<float> ws_rope_cos, ws_rope_sin;
     mutable int cached_rope_S = 0;
 
@@ -284,7 +284,8 @@ struct MeanFlowDitCpu {
         float* sub  = ws_sub.ensure((size_t)S * DIM);
         float* qkvg = ws_qkvg.ensure((size_t)S * (4 * DIM));
         float* Q    = ws_Q.ensure((size_t)HEADS * S * HD);
-        float* Ks   = ws_Ks.ensure((size_t)HEADS * S * HD);
+        const int n_kb_s = (S + 15) / 16;
+        float* Kts  = ops.kt_scratch.ensure((size_t)HEADS * n_kb_s * HD * 16);
         float* Vs   = ws_Vs.ensure((size_t)HEADS * S * HD);
         float* attn = ws_attn.ensure((size_t)S * DIM);
         float* swi  = ws_swi.ensure((size_t)S * MLP_DIM);
@@ -323,40 +324,12 @@ struct MeanFlowDitCpu {
                 // 1. Fused QKVGate GEMM
                 ops.linear(h, *B.wqkvg, nullptr, qkvg, S, 0.0f);
 
-                // Split Q, K_self, V_self + per-head RMSNorm + half_rotary RoPE (ZERO ContextKV copy!)
-                const float* qnw = B.q_norm->f32();
-                const float* knw = B.k_norm->f32();
-                ops.pool.parallel_for(HEADS, [&](int, int h0, int h1) {
-                    for (int hh = h0; hh < h1; ++hh) {
-                        float* Qh  = Q  + (size_t)hh * S * HD;
-                        float* Kh  = Ks + (size_t)hh * S * HD;
-                        float* Vh  = Vs + (size_t)hh * S * HD;
-                        const bool do_rope = (hh < (HEADS >> 1));
-                        for (int s = 0; s < S; ++s) {
-                            const float* row = qkvg + (size_t)s * (4 * DIM);
-                            float* dq = Qh + (size_t)s * HD;
-                            float* dk = Kh + (size_t)s * HD;
-                            float* dv = Vh + (size_t)s * HD;
-                            ops.rmsnorm_row(row + 0 * DIM + hh * HD, qnw + hh * HD, dq, HD, 1e-5f);
-                            ops.rmsnorm_row(row + 1 * DIM + hh * HD, knw + hh * HD, dk, HD, 1e-5f);
-                            std::memcpy(dv, row + 2 * DIM + hh * HD, HD * sizeof(float));
-                            if (do_rope) {
-                                const float* cp = rope_cos + (size_t)s * 32;
-                                const float* sp = rope_sin + (size_t)s * 32;
-                                for (int k = 0; k < 32; ++k) {
-                                    float q0 = dq[2*k], q1 = dq[2*k+1];
-                                    dq[2*k] = q0 * cp[k] - q1 * sp[k]; dq[2*k+1] = q0 * sp[k] + q1 * cp[k];
-                                    float k0 = dk[2*k], k1 = dk[2*k+1];
-                                    dk[2*k] = k0 * cp[k] - k1 * sp[k]; dk[2*k+1] = k0 * sp[k] + k1 * cp[k];
-                                }
-                            }
-                        }
-                    }
-                });
+                // Fused SIMD QKV split + per-head RMSNorm + half-rotary RoPE + Kt_self packing (single barrier!)
+                ops.dit_qkv_rope_packk(qkvg, B.q_norm->f32(), B.k_norm->f32(), rope_cos, rope_sin, Q, Kts, Vs, S, HEADS);
 
                 // 2. Zero-Copy Multi-ISA Full-FP32 Q/K Tiled FlashAttention + Fused Sigmoid Gate!
                 ops.sdpa_dit_zerocopy_gated(
-                    Q, Ks, Vs,
+                    Q, Kts, Vs,
                     ctx.K_ctx > 0 ? ctx.Kt_f32[lay].data() : nullptr,
                     ctx.K_ctx > 0 ? ctx.V[lay].data()      : nullptr,
                     qkvg, attn, S, ctx.K_ctx, HEADS);

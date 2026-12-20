@@ -578,9 +578,16 @@ struct KernelTable {
         ThreadPool& pool, const float* Q, const float* K, const float* V, float* Out,
         int Sq, int Sk, int H_q, int H_kv, int HD, int window_half) = nullptr;
 
+    void (*dit_qkv_rope_packk)(
+        ThreadPool& pool,
+        const float* qkvg, const float* q_norm, const float* k_norm,
+        const float* rope_cos, const float* rope_sin,
+        float* Q, float* Kt_self_f32, float* V_self,
+        int S, int HEADS) = nullptr;
+
     void (*sdpa_dit_zerocopy_gated)(
         CpuOpsCtx& ops,
-        const float* Q, const float* K_self, const float* V_self,
+        const float* Q, const float* Kt_self_f32, const float* V_self,
         const float* Kt_ctx_f32, const float* V_ctx,
         const float* qkvg, float* Out, int Sq, int Sk_ctx, int H) = nullptr;
 
@@ -688,11 +695,18 @@ struct CpuOpsCtx {
         K->sdpa_f32(pool, Q, Kc, V, Out, Sq, Sk, H_q, H_kv, HD, window_half);
     }
 
+    inline void dit_qkv_rope_packk(
+            const float* qkvg, const float* q_norm, const float* k_norm,
+            const float* rope_cos, const float* rope_sin,
+            float* Q, float* Kt_self_f32, float* V_self, int S, int HEADS) {
+        K->dit_qkv_rope_packk(pool, qkvg, q_norm, k_norm, rope_cos, rope_sin, Q, Kt_self_f32, V_self, S, HEADS);
+    }
+
     inline void sdpa_dit_zerocopy_gated(
-            const float* Q, const float* K_self, const float* V_self,
+            const float* Q, const float* Kt_self_f32, const float* V_self,
             const float* Kt_ctx_f32, const float* V_ctx,
             const float* qkvg, float* Out, int Sq, int Sk_ctx, int H) {
-        K->sdpa_dit_zerocopy_gated(*this, Q, K_self, V_self, Kt_ctx_f32, V_ctx, qkvg, Out, Sq, Sk_ctx, H);
+        K->sdpa_dit_zerocopy_gated(*this, Q, Kt_self_f32, V_self, Kt_ctx_f32, V_ctx, qkvg, Out, Sq, Sk_ctx, H);
     }
 
     inline void snake1d(const float* in, const float* alpha, const float* inv_alpha, float* out, int T, int C) {

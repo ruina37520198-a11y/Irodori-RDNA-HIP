@@ -14,12 +14,15 @@
 2. **DiT FlashAttention Q/K 升級全 FP32**：消除 BF16 Q/K 捨入漂移（BF16 8 種子 vs PyTorch FP32 達 `32.2 dB`），並同時加速 `AVX2_FMA` / `AVX512_VNNI`。
 3. **`SpeakerEnc` 8 層權重改為原生 FP32 (`DTYPE_F32_PACK`)**：每個參考音色啟動時僅算一次並進 4 槽 LRU 快取（推論期 **`0 ms`** 額外開銷），說話人特徵保真度由 `30.9 dB` 提升至 **`>110 dB`**。
 4. **重取樣器升級為 4-term Blackman-Harris-32 Sinc**：修正舊版 Hamming-16 邊界截斷缺陷，重取樣止帶抑制度由 `57.0 dB` 提升至 **`132.3 dB`**（`44.1k→48k`）。
+5. **零溢位 SIMD 核心加速（純 C++ 優化，權重檔完全相容免重載）**：
+   - 單趟 5-ZMM `pack_a_u8_g80`、`8×48`／`8×2`（AVX-512）與 `4×16`／`4×8`（AVX2）L1 累加 Group-80 W8A8 微核心、單屏障融合 `dit_qkv_rope_packk`（省去 48 次執行緒屏障），以及顯式 16-ZMM 零溢位 4-Row FlashAttention (`QK 4×48` + `PV 4×64`)。
+   - 在完全保留 v2.3 零抖動音質下，`AVX512_FULL 12T` 提速至 **`187.1 ms`（`53.0× RT`）**、`8T` 至 **`230.7 ms`（`43.0× RT`）**，`AVX512_VNNI 8T` 至 **`30.9× RT`**，`AVX2_VNNI` 至 **`16.7× RT` (8T)／`21.8× RT` (12T)**。
 
 ---
 
 ## 目錄結構
 
-- `irodori_cpu.exe` — 5 層指令集嚴格隔離之單一可執行檔（`1,461,760` bytes / `1.39 MiB`）
+- `irodori_cpu.exe` — 5 層指令集嚴格隔離之單一可執行檔（`1,486,336` bytes / `1.42 MiB`）
 - `weights\Irodori_DualCodec_F32.ilfm` — 雙解碼器統一權重容器（`fast24k` + `dacvae48k`，100% FP32，`388.91 MiB`，與 v2.2 位元完全相容免重載）
 - `weights\Irodori_v5_Small_MF_INT8_DIT.icpu` — v2.3 零崩潰分組 INT8 (MLP G=80) + BF16 Attn + FP32 SpeakerEnc（建議預設，`2.35 GiB`）
 - `weights\Irodori_v5_Small_MF_BF16.icpu` — 全 BF16 + FP32 SpeakerEnc 模型（最高保真度，`2.49 GiB`）
@@ -36,7 +39,7 @@
 |---|---|---|
 | `avx512` | AVX-512F/BW/VL/DQ/VNNI/BF16 | 最高速（AMD Zen 4/5、Intel Sapphire Rapids+） |
 | `avx512_vnni` | AVX-512F/BW/VL/DQ/VNNI | 無 BF16 的 AVX-512 CPU（Intel Ice/Tiger/Rocket Lake） |
-| `avx2_vnni` | AVX2 + FMA + F16C + AVX-VNNI (VEX) | Intel 12–14th Gen / Core Ultra / AMD Zen 5 等（28 條 VEX `vpdpbusd`，0 EVEX） |
+| `avx2_vnni` | AVX2 + FMA + F16C + AVX-VNNI (VEX) | Intel 12–14th Gen / Core Ultra / AMD Zen 5 等（32 條 VEX `vpdpbusd`，0 EVEX） |
 | `avx2` | AVX2 + FMA + F16C | 通用現代 x86-64 CPU |
 | `scalar` | x86-64 基礎指令集 | 純標量備援相容層 |
 
@@ -45,7 +48,7 @@
 ## 快速啟動 HTTP API（`start_api.ps1`）
 
 ```powershell
-# 預設：v2.3 INT8 + fast24k（24 kHz 極速，約 51.5x RT / 9.92s 音訊 192 ms）
+# 預設：v2.3 INT8 + fast24k（24 kHz 極速，最高約 53.0x RT / 9.92s 音訊 187 ms）
 .\start_api.ps1 -RefWav "path\to\ref.wav"
 
 # 切換為 48 kHz 原生 DACVAE 預設解碼器 + BF16 模型
