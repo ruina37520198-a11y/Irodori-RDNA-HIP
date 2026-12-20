@@ -1,5 +1,5 @@
 // ============================================================================
-// irodori_cpu.exe v2.2 — Universal Multi-ISA Pure-CPU Irodori-TTS v5-Small-MF + DualCodec (24k Fast / 48k DACVAE)
+// irodori_cpu.exe v2.3 — Universal Multi-ISA Pure-CPU Irodori-TTS v5-Small-MF + DualCodec (24k Fast / 48k DACVAE)
 //   - ZERO GPU VRAM, ZERO ROCm/CUDA/Python/CRT DLL dependencies!
 //   - 5-Tier Runtime CPUID + OS XCR0 Dispatch (AVX512_FULL -> AVX512_VNNI -> AVX2_VNNI -> AVX2_FMA -> SCALAR)
 //   - Physical-Core / Intel Hybrid P-Core aware auto-threading (--threads 0)
@@ -540,8 +540,8 @@ struct IrodoriCpuEngine {
             write_wav_pcm16(out_wav, got_wav_e2e.data(), got_wav_e2e.size(), 24000);
             std::printf("[SAVED] %s\n", out_wav.c_str());
         }
-        double min_lat_snr = (model_store.quant_mode == 0) ? 15.0 : 6.0;
-        double min_v0_snr  = (model_store.quant_mode == 0) ? 20.0 : 18.0;
+        double min_lat_snr = (model_store.quant_mode == 0) ? 18.0 : 15.0;
+        double min_v0_snr  = (model_store.quant_mode == 0) ? 24.0 : 20.0;
         return (tok_ok && pm_dec.snr_db > 70.0 && dac48_ok && pm_v0.snr_db > min_v0_snr && pm_lat.snr_db > min_lat_snr) ? 0 : 1;
     }
 };
@@ -616,7 +616,7 @@ int main(int argc, char** argv) {
             else if (a == "--cpu-info")        show_info     = true;
             else if (a == "--help" || a == "-h") {
                 std::printf(
-                    "irodori_cpu.exe v2.2 — Universal Multi-ISA Pure-CPU Irodori-TTS v5-Small-MF DualCodec\n"
+                    "irodori_cpu.exe v2.3 — Universal Multi-ISA Pure-CPU Irodori-TTS v5-Small-MF DualCodec\n"
                     "Usage:\n"
                     "  irodori_cpu --model <.icpu> --codec <.ilfm> [options]\n"
                     "Options:\n"
@@ -730,7 +730,7 @@ int main(int argc, char** argv) {
                 char buf[640];
                 std::snprintf(
                     buf, sizeof(buf),
-                    "{\"status\":\"ok\",\"engine\":\"irodori-cpu\",\"version\":\"2.2\","
+                    "{\"status\":\"ok\",\"engine\":\"irodori-cpu\",\"version\":\"2.3\","
                     "\"isa\":\"%s\",\"quant_mode\":\"%s\",\"default_decoder\":\"%s\","
                     "\"available_decoders\":%s,\"sample_rate\":%d,"
                     "\"vram_mb\":0,\"threads\":%d,\"rss_mib\":%.1f",

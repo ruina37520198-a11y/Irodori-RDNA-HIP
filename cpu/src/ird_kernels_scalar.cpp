@@ -59,6 +59,44 @@ static void pack_a_u8_block8_scalar(
     }
 }
 
+static void pack_a_u8_g80_block8_scalar(
+        const float* __restrict__ X, uint32_t* __restrict__ dst_panel, float* __restrict__ x_scale_g,
+        int m0, int M, int K, int n_groups) {
+    const int mr = std::min(8, M - m0);
+    for (int g = 0; g < n_groups; ++g) {
+        const int k_beg = g * 80;
+        const int k_end = std::min(K, k_beg + 80);
+        float inv_sc[8] = {};
+        for (int r = 0; r < mr; ++r) {
+            const float* src = X + (size_t)(m0 + r) * K;
+            float amax = 0.0f;
+            for (int k = k_beg; k < k_end; ++k) amax = std::max(amax, std::abs(src[k]));
+            float sc = std::max(amax, 1e-8f) * (1.0f / 127.0f);
+            x_scale_g[(size_t)(m0 + r) * n_groups + g] = sc;
+            inv_sc[r] = 1.0f / sc;
+        }
+        for (int r = mr; r < 8; ++r) x_scale_g[(size_t)(m0 + r) * n_groups + g] = 0.0f;
+        for (int qg = 0; qg < 20; ++qg) {
+            int k = k_beg + qg * 4;
+            uint32_t* out = dst_panel + (size_t)(g * 20 + qg) * 8;
+            for (int r = 0; r < mr; ++r) {
+                const float* src = X + (size_t)(m0 + r) * K;
+                uint32_t pack = 0;
+                for (int b = 0; b < 4; ++b) {
+                    uint8_t u = 128;
+                    if (k + b < K) {
+                        int q = (int)std::lrintf(std::max(-127.0f, std::min(127.0f, src[k + b] * inv_sc[r])));
+                        u = (uint8_t)(q + 128);
+                    }
+                    pack |= ((uint32_t)u << (b * 8));
+                }
+                out[r] = pack;
+            }
+            for (int r = mr; r < 8; ++r) out[r] = 0x80808080u;
+        }
+    }
+}
+
 static void gemm_bf16_pack16_scalar(
         const uint32_t* __restrict__ Ap, const uint16_t* __restrict__ W,
         const float* __restrict__ bias, float* __restrict__ Y,
@@ -133,6 +171,60 @@ static void gemm_i8_pack16_scalar(
                 float* ym = Y + (size_t)(m0 + r) * N + n0;
                 for (int j = 0; j < nr; ++j) {
                     float val = (float)acc[r][j] * (xs * w_scale[n0 + j]) + (bias ? bias[n0 + j] : 0.0f);
+                    ym[j] = (beta == 0.0f) ? val : (ym[j] * beta + val);
+                }
+            }
+        }
+    }
+}
+
+static void gemm_i8_g80_pack16_scalar(
+        const uint32_t* __restrict__ Ap, const float* __restrict__ x_scale_g,
+        const int8_t* __restrict__ W, const float* __restrict__ w_scale_g, const int32_t* __restrict__ w_rowsum_g,
+        const float* __restrict__ bias, float* __restrict__ Y,
+        int M, int N, int n_groups, int mb_beg, int mb_end, int s_beg, int s_end, float beta) {
+    (void)w_rowsum_g;
+    const int K_quads = n_groups * 20;
+    const size_t strip_stride = (size_t)K_quads * 64;
+    const size_t ap_stride    = (size_t)K_quads * 8;
+    const size_t sc_stride    = (size_t)n_groups * 16;
+    for (int s = s_beg; s < s_end; ++s) {
+        const int8_t* wp   = W + (size_t)s * strip_stride;
+        const float*  ws_b = w_scale_g + (size_t)s * sc_stride;
+        const int n0 = s * 16;
+        const int nr = std::min(16, N - n0);
+        for (int mb = mb_beg; mb < mb_end; ++mb) {
+            const uint32_t* ap = Ap + (size_t)mb * ap_stride;
+            const int m0 = mb * 8, mr = std::min(8, M - m0);
+            float facc[8][16] = {};
+            for (int g = 0; g < n_groups; ++g) {
+                int32_t acc[8][16] = {};
+                const int kq0 = g * 20;
+                for (int qg = 0; qg < 20; ++qg) {
+                    const int kq = kq0 + qg;
+                    const int8_t* wk  = wp + (size_t)kq * 64;
+                    const uint32_t* a = ap + (size_t)kq * 8;
+                    for (int r = 0; r < mr; ++r) {
+                        int32_t a0 = (int32_t)((a[r] >>  0) & 0xFFu) - 128;
+                        int32_t a1 = (int32_t)((a[r] >>  8) & 0xFFu) - 128;
+                        int32_t a2 = (int32_t)((a[r] >> 16) & 0xFFu) - 128;
+                        int32_t a3 = (int32_t)((a[r] >> 24) & 0xFFu) - 128;
+                        for (int j = 0; j < nr; ++j) {
+                            const int8_t* wj = wk + j * 4;
+                            acc[r][j] += a0 * wj[0] + a1 * wj[1] + a2 * wj[2] + a3 * wj[3];
+                        }
+                    }
+                }
+                const float* ws = ws_b + (size_t)g * 16;
+                for (int r = 0; r < mr; ++r) {
+                    float xs = x_scale_g[(size_t)(m0 + r) * n_groups + g];
+                    for (int j = 0; j < nr; ++j) facc[r][j] += (float)acc[r][j] * (xs * ws[j]);
+                }
+            }
+            for (int r = 0; r < mr; ++r) {
+                float* ym = Y + (size_t)(m0 + r) * N + n0;
+                for (int j = 0; j < nr; ++j) {
+                    float val = facc[r][j] + (bias ? bias[n0 + j] : 0.0f);
                     ym[j] = (beta == 0.0f) ? val : (ym[j] * beta + val);
                 }
             }
@@ -220,6 +312,69 @@ static void gemm_i8_w13_swiglu_scalar(
                     float f1 = (float)a_acc[r][j] * (xs * w_scale[n0 + j]);
                     float f3 = (float)b_acc[r][j] * (xs * w_scale[n3 + j]);
                     ym[j] = (f1 / (1.0f + std::exp(-f1))) * f3;
+                }
+            }
+        }
+    }
+}
+
+static void gemm_i8_g80_w13_swiglu_scalar(
+        const uint32_t* __restrict__ Ap, const float* __restrict__ x_scale_g,
+        const int8_t* __restrict__ W, const float* __restrict__ w_scale_g, const int32_t* __restrict__ w_rowsum_g,
+        float* __restrict__ Swi, int M, int FF, int n_groups, int s_beg, int s_end) {
+    (void)w_rowsum_g;
+    const int n_ff_strips = FF / 16;
+    const int M_blocks = (M + 7) / 8;
+    const int K_quads = n_groups * 20;
+    const size_t strip_stride = (size_t)K_quads * 64;
+    const size_t ap_stride    = (size_t)K_quads * 8;
+    const size_t sc_stride    = (size_t)n_groups * 16;
+    for (int s = s_beg; s < s_end; ++s) {
+        const int8_t* wp1   = W + (size_t)s * strip_stride;
+        const int8_t* wp3   = W + (size_t)(s + n_ff_strips) * strip_stride;
+        const float*  ws1_b = w_scale_g + (size_t)s * sc_stride;
+        const float*  ws3_b = w_scale_g + (size_t)(s + n_ff_strips) * sc_stride;
+        const int n0 = s * 16;
+        for (int mb = 0; mb < M_blocks; ++mb) {
+            const uint32_t* ap = Ap + (size_t)mb * ap_stride;
+            const int m0 = mb * 8, mr = std::min(8, M - m0);
+            float fa[8][16] = {}, fb[8][16] = {};
+            for (int g = 0; g < n_groups; ++g) {
+                int32_t a_acc[8][16] = {}, b_acc[8][16] = {};
+                const int kq0 = g * 20;
+                for (int qg = 0; qg < 20; ++qg) {
+                    const int kq = kq0 + qg;
+                    const int8_t* w1 = wp1 + (size_t)kq * 64;
+                    const int8_t* w3 = wp3 + (size_t)kq * 64;
+                    const uint32_t* x = ap + (size_t)kq * 8;
+                    for (int r = 0; r < mr; ++r) {
+                        int32_t x0 = (int32_t)((x[r] >>  0) & 0xFFu) - 128;
+                        int32_t x1 = (int32_t)((x[r] >>  8) & 0xFFu) - 128;
+                        int32_t x2 = (int32_t)((x[r] >> 16) & 0xFFu) - 128;
+                        int32_t x3 = (int32_t)((x[r] >> 24) & 0xFFu) - 128;
+                        for (int j = 0; j < 16; ++j) {
+                            const int8_t* p1 = w1 + j * 4;
+                            const int8_t* p3 = w3 + j * 4;
+                            a_acc[r][j] += x0 * p1[0] + x1 * p1[1] + x2 * p1[2] + x3 * p1[3];
+                            b_acc[r][j] += x0 * p3[0] + x1 * p3[1] + x2 * p3[2] + x3 * p3[3];
+                        }
+                    }
+                }
+                const float* ws1 = ws1_b + (size_t)g * 16;
+                const float* ws3 = ws3_b + (size_t)g * 16;
+                for (int r = 0; r < mr; ++r) {
+                    float xs = x_scale_g[(size_t)(m0 + r) * n_groups + g];
+                    for (int j = 0; j < 16; ++j) {
+                        fa[r][j] += (float)a_acc[r][j] * (xs * ws1[j]);
+                        fb[r][j] += (float)b_acc[r][j] * (xs * ws3[j]);
+                    }
+                }
+            }
+            for (int r = 0; r < mr; ++r) {
+                float* ym = Swi + (size_t)(m0 + r) * FF + n0;
+                for (int j = 0; j < 16; ++j) {
+                    float f1 = fa[r][j];
+                    ym[j] = (f1 / (1.0f + std::exp(-f1))) * fb[r][j];
                 }
             }
         }
@@ -360,13 +515,13 @@ static void sdpa_f32_scalar(
 
 static void sdpa_dit_zerocopy_gated_scalar(
         CpuOpsCtx& ops,
-        const float*    __restrict__ Q,
-        const float*    __restrict__ K_self,
-        const float*    __restrict__ V_self,
-        const uint16_t* __restrict__ Kt_ctx_bf,
-        const float*    __restrict__ V_ctx,
-        const float*    __restrict__ qkvg,
-        float*          __restrict__ Out,
+        const float* __restrict__ Q,
+        const float* __restrict__ K_self,
+        const float* __restrict__ V_self,
+        const float* __restrict__ Kt_ctx_f32,
+        const float* __restrict__ V_ctx,
+        const float* __restrict__ qkvg,
+        float*       __restrict__ Out,
         int Sq, int Sk_ctx, int H) {
     constexpr int HD = 64;
     const int D_out  = H * HD;
@@ -379,8 +534,8 @@ static void sdpa_dit_zerocopy_gated_scalar(
             const float* Qh  = Q      + (size_t)h * Sq * HD;
             const float* Ks  = K_self + (size_t)h * Sq * HD;
             const float* Vs  = V_self + (size_t)h * Sq * HD;
-            const uint16_t* Ktc = Kt_ctx_bf ? (Kt_ctx_bf + (size_t)h * n_kb_c * 32 * 32) : nullptr;
-            const float* Vc     = V_ctx     ? (V_ctx     + (size_t)h * Sk_ctx * HD) : nullptr;
+            const float* Ktc = Kt_ctx_f32 ? (Kt_ctx_f32 + (size_t)h * n_kb_c * HD * 16) : nullptr;
+            const float* Vc  = V_ctx      ? (V_ctx      + (size_t)h * Sk_ctx * HD) : nullptr;
 
             for (int i = 0; i < Sq; ++i) {
                 const float* qi = Qh + (size_t)i * HD;
@@ -396,12 +551,9 @@ static void sdpa_dit_zerocopy_gated_scalar(
                 if (Sk_ctx > 0 && Ktc) {
                     for (int j = 0; j < Sk_ctx; ++j) {
                         int kb = j / 16, jj = j % 16;
-                        const uint16_t* blk = Ktc + (size_t)kb * 32 * 32;
+                        const float* blk = Ktc + (size_t)kb * HD * 16;
                         float dot = 0.0f;
-                        for (int dp = 0; dp < 32; ++dp) {
-                            const uint16_t* p = blk + (size_t)dp * 32 + jj * 2;
-                            dot += qi[dp * 2 + 0] * bf16_to_f32(p[0]) + qi[dp * 2 + 1] * bf16_to_f32(p[1]);
-                        }
+                        for (int d = 0; d < HD; ++d) dot += qi[d] * blk[d * 16 + jj];
                         s_ctx[(size_t)j] = dot;
                         if (dot > mx) mx = dot;
                     }
@@ -549,10 +701,13 @@ const KernelTable* get_kernels_scalar() {
         "SCALAR",
         pack_a_bf16_block8_scalar,
         pack_a_u8_block8_scalar,
+        pack_a_u8_g80_block8_scalar,
         gemm_bf16_pack16_scalar,
         gemm_i8_pack16_scalar,
+        gemm_i8_g80_pack16_scalar,
         gemm_bf16_w13_swiglu_scalar,
         gemm_i8_w13_swiglu_scalar,
+        gemm_i8_g80_w13_swiglu_scalar,
         gemm_f32_pack16_direct_scalar,
         gemm_f32_raw_rows_scalar,
         rmsnorm_row_scalar,

@@ -181,11 +181,11 @@ struct MeanFlowDitCpu {
         }
     }
 
-    // Zero-Copy ContextKV: Kt_bf is pre-transposed & pre-scaled BF16 [HEADS, n_kb_ctx, 32, 32]!
+    // Zero-Copy ContextKV: Kt_f32 is pre-transposed & pre-scaled FP32 [HEADS, n_kb_ctx, 64, 16]!
     struct ContextKV {
         int K_ctx = 0;
-        AlignedVec<uint16_t> Kt_bf[N_LAYERS]; // [HEADS, ceil(K_ctx/16), 32, 32] BF16 (64B aligned!)
-        AlignedVec<float>    V[N_LAYERS];     // [HEADS, K_ctx, 64]
+        AlignedVec<float> Kt_f32[N_LAYERS]; // [HEADS, ceil(K_ctx/16), 64, 16] FP32 (64B aligned!)
+        AlignedVec<float> V[N_LAYERS];      // [HEADS, K_ctx, 64]
     };
 
     void project_context(
@@ -205,8 +205,8 @@ struct MeanFlowDitCpu {
 
         for (int i = 0; i < N_LAYERS; ++i) {
             const auto& B = blocks[i];
-            uint16_t* Kt_i = ctx.Kt_bf[i].ensure((size_t)HEADS * std::max(1, n_kb_c) * 32 * 32);
-            float*    V_i  = ctx.V[i].ensure((size_t)HEADS * std::max(1, ctx.K_ctx) * HD);
+            float* Kt_i = ctx.Kt_f32[i].ensure((size_t)HEADS * std::max(1, n_kb_c) * HD * 16);
+            float* V_i  = ctx.V[i].ensure((size_t)HEADS * std::max(1, ctx.K_ctx) * HD);
             const float* knw = B.k_norm->f32();
 
             int col_off = 0;
@@ -237,8 +237,8 @@ struct MeanFlowDitCpu {
             if (ctx.K_ctx > 0) {
                 ops.pool.parallel_for(HEADS, [&](int, int h0, int h1) {
                     for (int h = h0; h < h1; ++h) {
-                        pack_k_head_t16_bf16(K_lin + (size_t)h * ctx.K_ctx * HD,
-                                             Kt_i  + (size_t)h * n_kb_c * 32 * 32, ctx.K_ctx, 0.125f);
+                        pack_k_head_t16_f32(K_lin + (size_t)h * ctx.K_ctx * HD,
+                                            Kt_i  + (size_t)h * n_kb_c * HD * 16, ctx.K_ctx, HD, 0.125f);
                     }
                 });
             }
@@ -354,11 +354,11 @@ struct MeanFlowDitCpu {
                     }
                 });
 
-                // 2. Zero-Copy Multi-ISA Tiled FlashAttention + Fused Sigmoid Gate!
+                // 2. Zero-Copy Multi-ISA Full-FP32 Q/K Tiled FlashAttention + Fused Sigmoid Gate!
                 ops.sdpa_dit_zerocopy_gated(
                     Q, Ks, Vs,
-                    ctx.K_ctx > 0 ? ctx.Kt_bf[lay].data() : nullptr,
-                    ctx.K_ctx > 0 ? ctx.V[lay].data()     : nullptr,
+                    ctx.K_ctx > 0 ? ctx.Kt_f32[lay].data() : nullptr,
+                    ctx.K_ctx > 0 ? ctx.V[lay].data()      : nullptr,
                     qkvg, attn, S, ctx.K_ctx, HEADS);
 
                 ops.linear(attn, *B.wo, nullptr, sub, S, 0.0f);

@@ -51,5 +51,5 @@ if ($RefWav -ne "") {
     $ArgList += @("--ref-wav", $RefWav)
 }
 
-Write-Host "[START] Irodori-CPU v2.2 DualCodec | model=$Model | decoder=$Decoder | isa=$Isa | threads=$Threads | http://$HostAddr`:$Port"
+Write-Host "[START] Irodori-CPU v2.3 DualCodec | model=$Model | decoder=$Decoder | isa=$Isa | threads=$Threads | http://$HostAddr`:$Port"
 & $Exe @ArgList

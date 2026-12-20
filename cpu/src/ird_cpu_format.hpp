@@ -59,12 +59,13 @@ inline std::string read_text_utf8_nobom(const std::string& path) {
 }
 
 enum TensorDtype : uint32_t {
-    DTYPE_F32       = 0,
-    DTYPE_BF16_RAW  = 1,
-    DTYPE_BF16_PACK = 2,
-    DTYPE_I8_PACK   = 3,
-    DTYPE_I8_RAW    = 4,
-    DTYPE_F32_PACK  = 5,
+    DTYPE_F32         = 0,
+    DTYPE_BF16_RAW    = 1,
+    DTYPE_BF16_PACK   = 2,
+    DTYPE_I8_PACK     = 3,
+    DTYPE_I8_RAW      = 4,
+    DTYPE_F32_PACK    = 5,
+    DTYPE_I8_G80_PACK = 6,
 };
 
 struct CpuTensor {
@@ -94,6 +95,25 @@ struct CpuTensor {
         size_t N_pad = (dims[0] + 15u) & ~size_t(15u);
         size_t K_pad = (dims[1] + 3u)  & ~size_t(3u);
         size_t off = align64(align64(N_pad * K_pad) + N_pad * sizeof(float));
+        return reinterpret_cast<const int32_t*>(data + off);
+    }
+
+    // For DTYPE_I8_G80_PACK (G=80, 20 quads/group):
+    //   [packed_i8: N_pad * K_pad] (64B aligned)
+    //   + [scales F32: (N_pad/16) * n_groups * 16] (64B aligned)
+    //   + [rowsums I32: (N_pad/16) * n_groups * 16]
+    int i8_g80_ngroups() const { return (int)((dims[1] + 79u) / 80u); }
+    const float* i8_g80_scales() const {
+        size_t N_pad = (dims[0] + 15u) & ~size_t(15u);
+        size_t K_pad = (size_t)i8_g80_ngroups() * 80u;
+        size_t off = align64(N_pad * K_pad);
+        return reinterpret_cast<const float*>(data + off);
+    }
+    const int32_t* i8_g80_rowsums() const {
+        size_t N_pad = (dims[0] + 15u) & ~size_t(15u);
+        size_t ng = (size_t)i8_g80_ngroups();
+        size_t K_pad = ng * 80u;
+        size_t off = align64(align64(N_pad * K_pad) + N_pad * ng * sizeof(float));
         return reinterpret_cast<const int32_t*>(data + off);
     }
 };
@@ -422,7 +442,7 @@ inline std::vector<float> resample_sinc(const std::vector<float>& in, int src_sr
     double ratio = (double)dst_sr / (double)src_sr;
     size_t out_n = (size_t)std::llround((double)in.size() * ratio);
     std::vector<float> out(out_n, 0.0f);
-    constexpr int HALF_W = 16;
+    constexpr int HALF_W = 32;
     constexpr double PI = 3.14159265358979323846;
     double cutoff = std::min(1.0, ratio);
     for (size_t i = 0; i < out_n; ++i) {
@@ -433,9 +453,12 @@ inline std::vector<float> resample_sinc(const std::vector<float>& in, int src_sr
             int idx = c + k;
             if (idx < 0 || idx >= (int)in.size()) continue;
             double dx = pos - (double)idx;
+            if (std::abs(dx) >= (double)HALF_W) continue;
             double x = dx * cutoff;
             double s = (std::abs(x) < 1e-9) ? 1.0 : (std::sin(PI * x) / (PI * x));
-            double win = 0.54 + 0.46 * std::cos(PI * dx / (double)HALF_W);
+            // 4-term Blackman-Harris window (-92 dB stopband, >123-132 dB audio-band fidelity)
+            double t = (dx / (double)HALF_W + 1.0) * PI;
+            double win = 0.35875 - 0.48829 * std::cos(t) + 0.14128 * std::cos(2.0 * t) - 0.01168 * std::cos(3.0 * t);
             double w = s * win * cutoff;
             acc += (double)in[(size_t)idx] * w;
             wsum += w;

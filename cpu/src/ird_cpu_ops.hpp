@@ -513,25 +513,6 @@ inline void pack_k_head_t16_f32(const float* __restrict__ Kh, float* __restrict_
     }
 }
 
-// Pack K [Sk, 64] FP32 -> Kt_bf16 [n_kb, 32, 16, 2] uint16 BF16 (pre-scaled by 0.125!)
-inline void pack_k_head_t16_bf16(const float* __restrict__ Kh, uint16_t* __restrict__ Kt, int Sk, float scale) {
-    const int n_kb = (Sk + 15) / 16;
-    for (int kb = 0; kb < n_kb; ++kb) {
-        int j0 = kb * 16, jn = std::min(16, Sk - j0);
-        uint16_t* dst = Kt + (size_t)kb * 32 * 32;
-        for (int dp = 0; dp < 32; ++dp) {
-            uint16_t* p = dst + (size_t)dp * 32;
-            int d0 = dp * 2, d1 = d0 + 1;
-            for (int j = 0; j < jn; ++j) {
-                const float* kr = Kh + (size_t)(j0 + j) * 64;
-                p[j * 2 + 0] = f32_to_bf16_rne(kr[d0] * scale);
-                p[j * 2 + 1] = f32_to_bf16_rne(kr[d1] * scale);
-            }
-            for (int j = jn; j < 16; ++j) { p[j * 2 + 0] = 0; p[j * 2 + 1] = 0; }
-        }
-    }
-}
-
 // ============================================================================
 // Multi-ISA Dispatched Kernel Table (implemented in isolated ISA .cpp TUs!)
 // ============================================================================
@@ -546,6 +527,9 @@ struct KernelTable {
     void (*pack_a_u8_block8)(
         const float* X, uint32_t* dst_panel, float* x_scale, int m0, int M, int K, int K_quads) = nullptr;
 
+    void (*pack_a_u8_g80_block8)(
+        const float* X, uint32_t* dst_panel, float* x_scale_g, int m0, int M, int K, int n_groups) = nullptr;
+
     void (*gemm_bf16_pack16)(
         const uint32_t* Ap, const uint16_t* W, const float* bias, float* Y,
         int M, int N, int K_pairs, int mb_beg, int mb_end, int s_beg, int s_end, float beta) = nullptr;
@@ -556,6 +540,12 @@ struct KernelTable {
         const float* bias, float* Y,
         int M, int N, int K_quads, int mb_beg, int mb_end, int s_beg, int s_end, float beta) = nullptr;
 
+    void (*gemm_i8_g80_pack16)(
+        const uint32_t* Ap, const float* x_scale_g,
+        const int8_t* W, const float* w_scale_g, const int32_t* w_rowsum_g,
+        const float* bias, float* Y,
+        int M, int N, int n_groups, int mb_beg, int mb_end, int s_beg, int s_end, float beta) = nullptr;
+
     void (*gemm_bf16_w13_swiglu)(
         const uint32_t* Ap, const uint16_t* W, float* Swi,
         int M, int FF, int K_pairs, int s_beg, int s_end) = nullptr;
@@ -564,6 +554,11 @@ struct KernelTable {
         const uint32_t* Ap, const float* x_scale,
         const int8_t* W, const float* w_scale, const int32_t* w_rowsum,
         float* Swi, int M, int FF, int K_quads, int s_beg, int s_end) = nullptr;
+
+    void (*gemm_i8_g80_w13_swiglu)(
+        const uint32_t* Ap, const float* x_scale_g,
+        const int8_t* W, const float* w_scale_g, const int32_t* w_rowsum_g,
+        float* Swi, int M, int FF, int n_groups, int s_beg, int s_end) = nullptr;
 
     void (*gemm_f32_pack16_direct)(
         const float* X, const float* W, const float* bias, float* Y,
@@ -586,7 +581,7 @@ struct KernelTable {
     void (*sdpa_dit_zerocopy_gated)(
         CpuOpsCtx& ops,
         const float* Q, const float* K_self, const float* V_self,
-        const uint16_t* Kt_ctx_bf, const float* V_ctx,
+        const float* Kt_ctx_f32, const float* V_ctx,
         const float* qkvg, float* Out, int Sq, int Sk_ctx, int H) = nullptr;
 
     // DiT fused residual + AdaLN / out_norm helpers
@@ -654,8 +649,6 @@ struct CpuOpsCtx {
     AlignedVec<uint32_t> a_pack32;
     AlignedVec<float>    a_scale;
     AlignedVec<float>    kt_scratch;
-    AlignedVec<uint16_t> q_bf_scratch;
-    AlignedVec<uint16_t> kt_bf_scratch;
 
     void init(int n_threads = 0, const std::string& isa_override = "auto") {
         caps = detect_cpu_caps();
@@ -697,9 +690,9 @@ struct CpuOpsCtx {
 
     inline void sdpa_dit_zerocopy_gated(
             const float* Q, const float* K_self, const float* V_self,
-            const uint16_t* Kt_ctx_bf, const float* V_ctx,
+            const float* Kt_ctx_f32, const float* V_ctx,
             const float* qkvg, float* Out, int Sq, int Sk_ctx, int H) {
-        K->sdpa_dit_zerocopy_gated(*this, Q, K_self, V_self, Kt_ctx_bf, V_ctx, qkvg, Out, Sq, Sk_ctx, H);
+        K->sdpa_dit_zerocopy_gated(*this, Q, K_self, V_self, Kt_ctx_f32, V_ctx, qkvg, Out, Sq, Sk_ctx, H);
     }
 
     inline void snake1d(const float* in, const float* alpha, const float* inv_alpha, float* out, int T, int C) {
@@ -773,6 +766,38 @@ struct CpuOpsCtx {
                     }
                 });
             }
+        } else if (W.dtype == DTYPE_I8_G80_PACK) {
+            const int n_groups = W.i8_g80_ngroups();
+            const int K_quads = n_groups * 20;
+            uint32_t* ap = a_pack32.ensure((size_t)M_blocks * K_quads * 8);
+            float*    as = a_scale.ensure((size_t)M_blocks * 8 * n_groups);
+            if (M_blocks >= 4) {
+                pool.parallel_for(M_blocks, [&](int, int b0, int b1) {
+                    for (int mb = b0; mb < b1; ++mb)
+                        K->pack_a_u8_g80_block8(X, ap + (size_t)mb * K_quads * 8, as, mb * 8, M, Kdim, n_groups);
+                });
+            } else {
+                for (int mb = 0; mb < M_blocks; ++mb)
+                    K->pack_a_u8_g80_block8(X, ap + (size_t)mb * K_quads * 8, as, mb * 8, M, Kdim, n_groups);
+            }
+            const int n_strips = (N + 15) / 16;
+            const int n_tiles48 = (n_strips + 2) / 3;
+            const float*   ws = W.i8_g80_scales();
+            const int32_t* wr = W.i8_g80_rowsums();
+            if (n_tiles48 >= nt * 2 || M_blocks < 4) {
+                pool.parallel_for(n_tiles48, [&](int, int t0, int t1) {
+                    K->gemm_i8_g80_pack16(ap, as, W.i8(), ws, wr, bias, Y, M, N, n_groups, 0, M_blocks, t0 * 3, std::min(n_strips, t1 * 3), beta);
+                });
+            } else {
+                int m_chunks = std::max(1, std::min(M_blocks, (nt * 2 + n_tiles48 - 1) / std::max(1, n_tiles48)));
+                pool.parallel_for(m_chunks * n_tiles48, [&](int, int i0, int i1) {
+                    for (int idx = i0; idx < i1; ++idx) {
+                        int mc = idx / n_tiles48, ti = idx % n_tiles48;
+                        int mb0 = (mc * M_blocks) / m_chunks, mb1 = ((mc + 1) * M_blocks) / m_chunks;
+                        K->gemm_i8_g80_pack16(ap, as, W.i8(), ws, wr, bias, Y, M, N, n_groups, mb0, mb1, ti * 3, std::min(n_strips, ti * 3 + 3), beta);
+                    }
+                });
+            }
         } else if (W.dtype == DTYPE_F32_PACK) {
             const int n_strips = (N + 15) / 16;
             const int n_tiles32 = (n_strips + 1) / 2;
@@ -840,6 +865,25 @@ struct CpuOpsCtx {
             const int32_t* wr = W13.i8_rowsums();
             pool.parallel_for(n_ff_strips, [&](int, int s0, int s1) {
                 K->gemm_i8_w13_swiglu(ap, as, W13.i8(), ws, wr, Swi, M, FF, K_quads, s0, s1);
+            });
+        } else if (W13.dtype == DTYPE_I8_G80_PACK && (FF % 16) == 0) {
+            const int n_groups = W13.i8_g80_ngroups();
+            const int K_quads = n_groups * 20;
+            uint32_t* ap = a_pack32.ensure((size_t)M_blocks * K_quads * 8);
+            float*    as = a_scale.ensure((size_t)M_blocks * 8 * n_groups);
+            if (M_blocks >= 4) {
+                pool.parallel_for(M_blocks, [&](int, int b0, int b1) {
+                    for (int mb = b0; mb < b1; ++mb)
+                        K->pack_a_u8_g80_block8(X, ap + (size_t)mb * K_quads * 8, as, mb * 8, M, Kdim, n_groups);
+                });
+            } else {
+                for (int mb = 0; mb < M_blocks; ++mb)
+                    K->pack_a_u8_g80_block8(X, ap + (size_t)mb * K_quads * 8, as, mb * 8, M, Kdim, n_groups);
+            }
+            const float*   ws = W13.i8_g80_scales();
+            const int32_t* wr = W13.i8_g80_rowsums();
+            pool.parallel_for(n_ff_strips, [&](int, int s0, int s1) {
+                K->gemm_i8_g80_w13_swiglu(ap, as, W13.i8(), ws, wr, Swi, M, FF, n_groups, s0, s1);
             });
         } else {
             std::vector<float> tmp((size_t)M * (2 * FF));
