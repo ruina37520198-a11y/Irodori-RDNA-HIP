@@ -464,6 +464,11 @@ static void gemm_i8_g80_pack16_avx2(
                 if (m0 >= M) break;
                 const int mr = std::min(4, M - m0);
 
+                // Zero-init f_acc once before g loop (eliminates 8x if(g==0) branches & shadow stack double-stores!)
+                for (int r = 0; r < 4; ++r) {
+                    _mm256_store_ps(f_acc[r][0], _mm256_setzero_ps());
+                    _mm256_store_ps(f_acc[r][1], _mm256_setzero_ps());
+                }
                 for (int g = 0; g < n_groups; ++g) {
                     __m256i c00=_mm256_setzero_si256(), c01=_mm256_setzero_si256();
                     __m256i c10=_mm256_setzero_si256(), c11=_mm256_setzero_si256();
@@ -505,13 +510,8 @@ static void gemm_i8_g80_pack16_avx2(
 #endif
                     auto acc_r = [&](int r, __m256i v0, __m256i v1) {
                         __m256 xs = _mm256_set1_ps(x_scale_g[(size_t)(m0 + r) * n_groups + g]);
-                        if (g == 0) {
-                            _mm256_store_ps(f_acc[r][0], _mm256_mul_ps(_mm256_cvtepi32_ps(v0), _mm256_mul_ps(xs, ws0)));
-                            _mm256_store_ps(f_acc[r][1], _mm256_mul_ps(_mm256_cvtepi32_ps(v1), _mm256_mul_ps(xs, ws1)));
-                        } else {
-                            _mm256_store_ps(f_acc[r][0], _mm256_fmadd_ps(_mm256_cvtepi32_ps(v0), _mm256_mul_ps(xs, ws0), _mm256_load_ps(f_acc[r][0])));
-                            _mm256_store_ps(f_acc[r][1], _mm256_fmadd_ps(_mm256_cvtepi32_ps(v1), _mm256_mul_ps(xs, ws1), _mm256_load_ps(f_acc[r][1])));
-                        }
+                        _mm256_store_ps(f_acc[r][0], _mm256_fmadd_ps(_mm256_cvtepi32_ps(v0), _mm256_mul_ps(xs, ws0), _mm256_load_ps(f_acc[r][0])));
+                        _mm256_store_ps(f_acc[r][1], _mm256_fmadd_ps(_mm256_cvtepi32_ps(v1), _mm256_mul_ps(xs, ws1), _mm256_load_ps(f_acc[r][1])));
                     };
                     if (mr > 0) acc_r(0, c00, c01);
                     if (mr > 1) acc_r(1, c10, c11);
@@ -703,6 +703,10 @@ static void gemm_i8_g80_w13_swiglu_avx2(
                     if (m0 >= M) break;
                     const int mr = std::min(4, M - m0);
 
+                    for (int r = 0; r < 4; ++r) {
+                        _mm256_store_ps(fa[r], _mm256_setzero_ps());
+                        _mm256_store_ps(fb[r], _mm256_setzero_ps());
+                    }
                     for (int g = 0; g < n_groups; ++g) {
                         __m256i a0=_mm256_setzero_si256(), b0=_mm256_setzero_si256();
                         __m256i a1=_mm256_setzero_si256(), b1=_mm256_setzero_si256();
@@ -744,13 +748,8 @@ static void gemm_i8_g80_w13_swiglu_avx2(
 #endif
                         auto acc_r = [&](int r, __m256i va, __m256i vb) {
                             __m256 xs = _mm256_set1_ps(x_scale_g[(size_t)(m0 + r) * n_groups + g]);
-                            if (g == 0) {
-                                _mm256_store_ps(fa[r], _mm256_mul_ps(_mm256_cvtepi32_ps(va), _mm256_mul_ps(xs, ws1)));
-                                _mm256_store_ps(fb[r], _mm256_mul_ps(_mm256_cvtepi32_ps(vb), _mm256_mul_ps(xs, ws3)));
-                            } else {
-                                _mm256_store_ps(fa[r], _mm256_fmadd_ps(_mm256_cvtepi32_ps(va), _mm256_mul_ps(xs, ws1), _mm256_load_ps(fa[r])));
-                                _mm256_store_ps(fb[r], _mm256_fmadd_ps(_mm256_cvtepi32_ps(vb), _mm256_mul_ps(xs, ws3), _mm256_load_ps(fb[r])));
-                            }
+                            _mm256_store_ps(fa[r], _mm256_fmadd_ps(_mm256_cvtepi32_ps(va), _mm256_mul_ps(xs, ws1), _mm256_load_ps(fa[r])));
+                            _mm256_store_ps(fb[r], _mm256_fmadd_ps(_mm256_cvtepi32_ps(vb), _mm256_mul_ps(xs, ws3), _mm256_load_ps(fb[r])));
                         };
                         if (mr > 0) acc_r(0, a0, b0);
                         if (mr > 1) acc_r(1, a1, b1);
@@ -1116,7 +1115,7 @@ static void dit_qkv_rope_packk_avx2(
     const int DIM    = HEADS * HD;
     const int n_kb_s = (S + 15) / 16;
     pool.parallel_for(HEADS, [&](int, int h0, int h1) {
-        alignas(32) float k_tmp[64];
+        alignas(32) float k_blk[16][64];
         for (int hh = h0; hh < h1; ++hh) {
             float* Qh  = Q           + (size_t)hh * S * HD;
             float* Kth = Kt_self_f32 + (size_t)hh * n_kb_s * HD * 16;
@@ -1137,6 +1136,7 @@ static void dit_qkv_rope_packk_avx2(
                     const float* rv = row + 2 * DIM + hh * HD;
                     float* dq = Qh + (size_t)s * HD;
                     float* dv = Vh + (size_t)s * HD;
+                    float* dk = k_blk[j];
 
                     __m256 qss = _mm256_setzero_ps(), kss = _mm256_setzero_ps();
                     for (int d = 0; d < 64; d += 8) {
@@ -1146,9 +1146,9 @@ static void dit_qkv_rope_packk_avx2(
                     __m256 qinv = _mm256_set1_ps(1.0f   / std::sqrt(hsum256_ps(qss) * (1.0f / 64.0f) + 1e-5f));
                     __m256 kinv = _mm256_set1_ps(0.125f / std::sqrt(hsum256_ps(kss) * (1.0f / 64.0f) + 1e-5f));
                     for (int d = 0; d < 64; d += 8) {
-                        _mm256_storeu_ps(dq    + d, _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(rq + d), qinv), _mm256_loadu_ps(qnw + d)));
-                        _mm256_store_ps (k_tmp + d, _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(rk + d), kinv), _mm256_loadu_ps(knw + d)));
-                        _mm256_storeu_ps(dv    + d, _mm256_loadu_ps(rv + d));
+                        _mm256_storeu_ps(dq + d, _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(rq + d), qinv), _mm256_loadu_ps(qnw + d)));
+                        _mm256_store_ps (dk + d, _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(rk + d), kinv), _mm256_loadu_ps(knw + d)));
+                        _mm256_storeu_ps(dv + d, _mm256_loadu_ps(rv + d));
                     }
                     if (do_rope) {
                         const float* cp = rope_cos + (size_t)s * 32;
@@ -1157,15 +1157,19 @@ static void dit_qkv_rope_packk_avx2(
                             float c = cp[k], sn = sp[k];
                             float qa = dq[2*k], qb = dq[2*k+1];
                             dq[2*k] = qa * c - qb * sn; dq[2*k+1] = qa * sn + qb * c;
-                            float ka = k_tmp[2*k], kbv = k_tmp[2*k+1];
-                            k_tmp[2*k] = ka * c - kbv * sn; k_tmp[2*k+1] = ka * sn + kbv * c;
+                            float ka = dk[2*k], kbv = dk[2*k+1];
+                            dk[2*k] = ka * c - kbv * sn; dk[2*k+1] = ka * sn + kbv * c;
                         }
                     }
-                    for (int d = 0; d < HD; ++d) kdst[d * 16 + j] = k_tmp[d];
                 }
                 if (jn < 16) {
-                    for (int d = 0; d < HD; ++d)
-                        for (int j = jn; j < 16; ++j) kdst[d * 16 + j] = 0.0f;
+                    __m256 vz = _mm256_setzero_ps();
+                    for (int j = jn; j < 16; ++j)
+                        for (int d = 0; d < 64; d += 8) _mm256_store_ps(k_blk[j] + d, vz);
+                }
+                for (int d = 0; d < HD; ++d) {
+                    float* out = kdst + (size_t)d * 16;
+                    for (int j = 0; j < 16; ++j) out[j] = k_blk[j][d];
                 }
             }
         }

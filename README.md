@@ -4,7 +4,7 @@
 >
 > **繁體中文簡介**：本倉庫同時收錄兩套免 Python 執行環境的 **Irodori-TTS v5-Small 日文表現力語音合成**原生推論引擎：
 > 1. **GPU 版（`rdna_irodori.exe` v1.0，AMD RDNA 4 / RDNA 3 Windows ROCm 10.2 HIP）**：無損 F16 `.rird`＋100% FP32 48 kHz `.rdac`，開啟 `--cpu-encoders` 在 RX 9070 上僅佔 **`~1.80 GiB` 獨立顯存**，支援 Host-RAM 動態 PEFT LoRA 熱調整。
-> 2. **純 CPU 雙解碼器版（`irodori_cpu.exe` v2.3 DualCodec，0 MiB GPU VRAM、零外部 DLL）**：支援 5 層 x86-64 ISA 嚴格隔離（`AVX512_FULL` → `SCALAR`）、4 步 MeanFlow（v2.3 零崩潰 Group-80 INT8 DiT / BF16 + FP32 SDPA Q/K + FP32 SpeakerEnc + Blackman-Harris-32 重取樣器 + 零溢位 4-Row SDPA / 8×48 G80 核心加速）與單一統一權重容器 `Irodori_DualCodec_F32.ilfm`，可於 CLI 與單次 HTTP 請求動態免重載切換 **`fast24k`（24 kHz，最高 `53.0× RT`）** 與 **`dacvae48k`（48 kHz 原生音質，`8.6× RT`）**。
+> 2. **純 CPU 雙解碼器版（`irodori_cpu.exe` v2.3 DualCodec，0 MiB GPU VRAM、零外部 DLL）**：支援 5 層 x86-64 ISA 嚴格隔離（`AVX512_FULL` → `SCALAR`）、4 步 MeanFlow（v2.3 零崩潰 Group-80 INT8 DiT / BF16 + FP32 SDPA Q/K + FP32 SpeakerEnc + Blackman-Harris-32 重取樣器 + 零溢位 6-Row SDPA / 全暫存器 G80 核心加速）與單一統一權重容器 `Irodori_DualCodec_F32.ilfm`，可於 CLI 與單次 HTTP 請求動態免重載切換 **`fast24k`（24 kHz，最高 `53.5× RT`）** 與 **`dacvae48k`（48 kHz 原生音質，`8.6× RT`）**。
 
 ---
 
@@ -12,8 +12,8 @@
 
 | Resource | Link | What's Inside |
 |---|---|---|
-| **Pre-Packed Weights & Portable Binaries (Hugging Face)** | [`Roland2531/Irodori-TTS-v5-Small-RDNA-HIP`](https://huggingface.co/Roland2531/Irodori-TTS-v5-Small-RDNA-HIP) | **GPU**: `Irodori_v5_Small_RDNA_F16.rird` (`2.30 GiB`) + `Semantic_DACVAE_JA_32d_F32.rdac` (`353.6 MiB`) + `bin/rdna_irodori.exe` + ROCm 10.2 portable ZIP<br>**CPU (`cpu/`)**: `Irodori_DualCodec_F32.ilfm` (`388.9 MiB`) + `Irodori_v5_Small_MF_INT8_DIT.icpu` (`2.35 GiB`, v2.3 Group-80) + `Irodori_v5_Small_MF_BF16.icpu` (`2.49 GiB`, FP32 SpeakerEnc) + `irodori_cpu.exe` (`1.42 MiB`) + standalone ZIP |
-| **Pure-CPU DualCodec Release (GitHub Releases)** | [`Irodori-CPU v2.3 DualCodec`](https://github.com/ruina37520198-a11y/Irodori-RDNA-HIP/releases/tag/cpu-v2.3-dualcodec) | Standalone `irodori_cpu-v2.3-dualcodec-win64.zip` (`614.0 KiB`, **zero external DLLs**) + `start_api.ps1` + `SHA256SUMS.txt` |
+| **Pre-Packed Weights & Portable Binaries (Hugging Face)** | [`Roland2531/Irodori-TTS-v5-Small-RDNA-HIP`](https://huggingface.co/Roland2531/Irodori-TTS-v5-Small-RDNA-HIP) | **GPU**: `Irodori_v5_Small_RDNA_F16.rird` (`2.30 GiB`) + `Semantic_DACVAE_JA_32d_F32.rdac` (`353.6 MiB`) + `bin/rdna_irodori.exe` + ROCm 10.2 portable ZIP<br>**CPU (`cpu/`)**: `Irodori_DualCodec_F32.ilfm` (`388.9 MiB`) + `Irodori_v5_Small_MF_INT8_DIT.icpu` (`2.35 GiB`, v2.3 Group-80) + `Irodori_v5_Small_MF_BF16.icpu` (`2.49 GiB`, FP32 SpeakerEnc) + `irodori_cpu.exe` (`1.41 MiB`) + standalone ZIP |
+| **Pure-CPU DualCodec Release (GitHub Releases)** | [`Irodori-CPU v2.3 DualCodec`](https://github.com/ruina37520198-a11y/Irodori-RDNA-HIP/releases/tag/cpu-v2.3-dualcodec) | Standalone `irodori_cpu-v2.3-dualcodec-win64.zip` (`609.7 KiB`, **zero external DLLs**) + `start_api.ps1` + `SHA256SUMS.txt` |
 | **GPU RDNA 4/3 Release (GitHub Releases)** | [`Irodori-RDNA-HIP v1.0`](https://github.com/ruina37520198-a11y/Irodori-RDNA-HIP/releases/tag/v1.0) | Self-contained `rdna_irodori-v1.0-win64-rocm10.2-gfx1201.zip` (6-arch fat binary `rdna_irodori.exe` + all 7 matched ROCm 10.2 DLLs + kernel libraries + AMD licenses) |
 | **Source Code & Packers (GitHub)** | [`ruina37520198-a11y/Irodori-RDNA-HIP`](https://github.com/ruina37520198-a11y/Irodori-RDNA-HIP) | GPU HIP/C++20 source (`src/`), Pure-CPU multi-ISA C++20 source (`cpu/src/`), packers, build scripts, and FP32 PyTorch gold verification harnesses |
 
@@ -32,8 +32,8 @@ See [`cpu/README.md`](cpu/README.md) for full CLI / HTTP documentation.
   - 8-layer `SpeakerEnc` runs once per reference voice (cached in 4-slot LRU -> **`0 ms`** runtime cost) and is packed in **`DTYPE_F32_PACK`** (`30.9 dB → >110 dB` speaker timbre fidelity).
   - Upgraded `resample_sinc` from Hamming-16 to **4-term Blackman-Harris-32** with strict cutoff (`57.0 dB → 132.3 dB` stopband rejection at `44.1k→48k`).
 - **Zero-Spill SIMD Kernel Acceleration (Binary-Only Update, Zero Weight Changes)**:
-  - Single-pass 5-ZMM `pack_a_u8_g80`, L1-accumulated `8×48` / `8×2` (AVX-512) and `4×16` / `4×8` (AVX2) Group-80 W8A8 microkernels, single-barrier fused `dit_qkv_rope_packk` (eliminating 48 thread barriers/utterance), and explicit 16-ZMM zero-spill 4-row FlashAttention (`QK 4×48` + `PV 4×64`).
-  - Lifts `AVX512_FULL 12T` to **`187.1 ms` (`53.0× RT`)**, `8T` to **`230.7 ms` (`43.0× RT`)**, `AVX512_VNNI 8T` to **`30.9× RT`**, and `AVX2_VNNI` to **`16.7× RT` (8T) / `21.8× RT` (12T)** with identical v2.3 zero-tremor weights.
+  - Single-pass 5-ZMM `pack_a_u8_g80`, 100% register-resident `4×48` / `4×2` (AVX-512, **0 stack spills / 0 store-pipe stalls on Zen 4 & Zen 5**) and branchless `4×16` / `4×8` (AVX2) Group-80 W8A8 microkernels, 4 KiB L1-staged contiguous single-barrier `dit_qkv_rope_packk` (-48 thread barriers/utterance), and explicit 24-ZMM zero-spill **6-row** FlashAttention (`QK 6×32` + `PV 6×64`, `Q_TASK=30`).
+  - Lifts `AVX512_FULL 12T` to **`185.6 ms` (`53.5× RT`)**, `8T` to **`230.3 ms` (`43.1× RT`)**, `AVX512_VNNI 8T` to **`30.9× RT`**, and `AVX2_VNNI` to **`16.5× RT` (8T) / `21.8× RT` (12T)** with identical v2.3 zero-tremor weights.
 - **Unified Dual-Codec Container (`Irodori_DualCodec_F32.ilfm`, `388.91 MiB`, 100% FP32)**:
   - Packs the shared 48 kHz Semantic-DACVAE reference encoder, the **24 kHz LFM Fast-Decoder (`fast24k`, 9.2M)**, and the **48 kHz Semantic-DACVAE decoder (`dacvae48k`, 84M)** into one 64-byte aligned mmap container (`flags=7`, unchanged from v2.2!).
   - **Zero-Fault Demand Paging**: When serving `fast24k`, the ~240 MiB 48 kHz DACVAE weight pages remain untouched on disk (`~1.23–1.52 GiB` RSS, `0 MiB` GPU VRAM).
@@ -47,7 +47,7 @@ See [`cpu/README.md`](cpu/README.md) for full CLI / HTTP documentation.
 
 | Mode (`12 threads`, `9.92 s` warm `01_daily`) | Total Time (RT Speedup) | Decoder Time | Short (`2.60 s`) | Physical RAM (RSS) |
 |---|---:|---:|---:|---:|
-| **v2.3 INT8 (G=80) + `fast24k` (`AVX512_FULL`)** | **`187.1 ms` (`53.0× RT`)** | `16.4 ms` | **`71.3 ms`** | **`1516.8 MiB`** |
+| **v2.3 INT8 (G=80) + `fast24k` (`AVX512_FULL`)** | **`185.6 ms` (`53.5× RT`)** | `14.2 ms` | **`71.3 ms`** | **`1516.8 MiB`** |
 | **v2.3 BF16 + `fast24k` (`AVX512_FULL`)** | **`227.1–235.3 ms` (`42.2–43.7× RT`)** | `14.9 ms` | **`86.1 ms`** | `1663.4 MiB` |
 | **v2.3 INT8 (G=80) + `fast24k` (`AVX2_VNNI`)** | **`455.8 ms` (`21.8× RT`)** | `22.9 ms` | **`159.0 ms`** | `1516.8 MiB` |
 | **v2.3 INT8 (G=80) + `dacvae48k` (`AVX512_FULL`)** | **`1156.2 ms` (`8.6× RT`)** | `983.4 ms` | **`297.8 ms`** | `1731.8 MiB` |
@@ -55,7 +55,7 @@ See [`cpu/README.md`](cpu/README.md) for full CLI / HTTP documentation.
 | **v2.3 INT8 (G=80) + `dacvae48k` (`AVX2_FMA`)** | `2188.8 ms` (`4.5× RT`) | `1577.6 ms` | `553.8 ms` | `1725.4 MiB` |
 | Reference: PyTorch CPU FP32 (48 kHz decode only, no watermark) | — | `2148.4 ms` | — | — |
 
-> With default `--threads 0` (8 physical cores): `v2.3 INT8 + fast24k` runs at **`43.0× RT` (`230.7 ms`)** on `AVX512_FULL`, **`30.9× RT` (`321.0 ms`)** on `AVX512_VNNI`, **`16.7× RT` (`593.3 ms`)** on `AVX2_VNNI`, and **`11.9× RT` (`831.5 ms`)** on `AVX2_FMA`.
+> With default `--threads 0` (8 physical cores): `v2.3 INT8 + fast24k` runs at **`43.1× RT` (`230.3 ms`)** on `AVX512_FULL`, **`30.9× RT` (`321.0 ms`)** on `AVX512_VNNI`, **`16.5× RT` (`601.3 ms`)** on `AVX2_VNNI`, and **`11.9× RT` (`831.5 ms`)** on `AVX2_FMA`.
 
 - **PyTorch FP32 Gold Parity (`--verify-gold`, `9.92 s`, ALL 5 ISA tiers `EXIT=0`)**:
   - `LFM Fast-Decoder (24 kHz)`: **`113.88 dB`** (`AVX512_FULL`) / **`113.80 dB`** (`AVX2_FMA`), `max_abs = 0.000005`, `cos = 1.0000000`.
