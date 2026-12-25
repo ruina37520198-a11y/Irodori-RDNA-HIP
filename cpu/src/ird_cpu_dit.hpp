@@ -58,50 +58,56 @@ struct MeanFlowDitCpu {
     mutable AlignedVec<float> ws_x, ws_h, ws_sub, ws_qkvg, ws_Q, ws_Vs, ws_attn, ws_swi, ws_vel;
     mutable AlignedVec<float> ws_rope_cos, ws_rope_sin;
     mutable int cached_rope_S = 0;
+    mutable std::vector<float> ws_adaln_table;
+    mutable std::vector<float> ws_dt_steps;
+    mutable int cached_adaln_steps = 0;
+    mutable const KernelTable* cached_adaln_k = nullptr;
 
     void bind(const IcpuModelStore& store) {
-        in_w     = &store.req("in_proj.weight");
-        in_b     = &store.req("in_proj.bias");
-        out_norm = &store.req("out_norm.weight");
-        out_w    = &store.req("out_proj.weight");
-        out_b    = &store.req("out_proj.bias");
-        cond0    = &store.req("cond_module.0.weight");
-        cond2    = &store.req("cond_module.2.weight");
-        cond4    = &store.req("cond_module.4.weight");
-        dcond0   = &store.req("delta_cond_module.0.weight");
-        dcond2   = &store.req("delta_cond_module.2.weight");
-        dcond4   = &store.req("delta_cond_module.4.weight");
+        cached_adaln_steps = 0;
+        cached_adaln_k = nullptr;
+        in_w     = &store.req_2d("in_proj.weight", DIM, LAT_DIM, DMASK_LINEAR_ANY);
+        in_b     = &store.req_1d("in_proj.bias", DIM);
+        out_norm = &store.req_1d("out_norm.weight", DIM);
+        out_w    = &store.req_2d("out_proj.weight", LAT_DIM, DIM, DMASK_LINEAR_ANY);
+        out_b    = &store.req_1d("out_proj.bias", LAT_DIM);
+        cond0    = &store.req_2d("cond_module.0.weight", DIM, 512, DMASK_LINEAR_ANY);
+        cond2    = &store.req_2d("cond_module.2.weight", DIM, DIM, DMASK_LINEAR_ANY);
+        cond4    = &store.req_2d("cond_module.4.weight", 3 * DIM, DIM, DMASK_LINEAR_ANY);
+        dcond0   = &store.req_2d("delta_cond_module.0.weight", DIM, 512, DMASK_LINEAR_ANY);
+        dcond2   = &store.req_2d("delta_cond_module.2.weight", DIM, DIM, DMASK_LINEAR_ANY);
+        dcond4   = &store.req_2d("delta_cond_module.4.weight", 3 * DIM, DIM, DMASK_LINEAR_ANY);
 
         auto bind_adaln = [&](const std::string& p, AdaLnW& a) {
-            a.shift_dn   = &store.req(p + "shift_down.weight");
-            a.shift_up_w = &store.req(p + "shift_up.weight");
-            a.shift_up_b = &store.req(p + "shift_up.bias");
-            a.scale_dn   = &store.req(p + "scale_down.weight");
-            a.scale_up_w = &store.req(p + "scale_up.weight");
-            a.scale_up_b = &store.req(p + "scale_up.bias");
-            a.gate_dn    = &store.req(p + "gate_down.weight");
-            a.gate_up_w  = &store.req(p + "gate_up.weight");
-            a.gate_up_b  = &store.req(p + "gate_up.bias");
+            a.shift_dn   = &store.req_2d(p + "shift_down.weight", ADALN_R, DIM, DMASK_LINEAR_ANY);
+            a.shift_up_w = &store.req_2d(p + "shift_up.weight", DIM, ADALN_R, DMASK_LINEAR_ANY);
+            a.shift_up_b = &store.req_1d(p + "shift_up.bias", DIM);
+            a.scale_dn   = &store.req_2d(p + "scale_down.weight", ADALN_R, DIM, DMASK_LINEAR_ANY);
+            a.scale_up_w = &store.req_2d(p + "scale_up.weight", DIM, ADALN_R, DMASK_LINEAR_ANY);
+            a.scale_up_b = &store.req_1d(p + "scale_up.bias", DIM);
+            a.gate_dn    = &store.req_2d(p + "gate_down.weight", ADALN_R, DIM, DMASK_LINEAR_ANY);
+            a.gate_up_w  = &store.req_2d(p + "gate_up.weight", DIM, ADALN_R, DMASK_LINEAR_ANY);
+            a.gate_up_b  = &store.req_1d(p + "gate_up.bias", DIM);
         };
 
         for (int i = 0; i < N_LAYERS; ++i) {
             std::string p = "blocks." + std::to_string(i) + ".";
             bind_adaln(p + "attention_adaln.", blocks[i].attn_adaln);
             bind_adaln(p + "mlp_adaln.",       blocks[i].mlp_adaln);
-            blocks[i].wqkvg      = &store.req(p + "attention.wqkvg.weight");
-            blocks[i].wo         = &store.req(p + "attention.wo.weight");
-            blocks[i].q_norm     = &store.req(p + "attention.q_norm.weight");
-            blocks[i].k_norm     = &store.req(p + "attention.k_norm.weight");
-            blocks[i].wk_text    = &store.req(p + "attention.wk_text.weight");
-            blocks[i].wv_text    = &store.req(p + "attention.wv_text.weight");
-            blocks[i].wk_speaker = &store.req(p + "attention.wk_speaker.weight");
-            blocks[i].wv_speaker = &store.req(p + "attention.wv_speaker.weight");
-            blocks[i].wk_voice   = &store.req(p + "attention.wk_voice.weight");
-            blocks[i].wv_voice   = &store.req(p + "attention.wv_voice.weight");
-            blocks[i].wk_style   = &store.req(p + "attention.wk_style.weight");
-            blocks[i].wv_style   = &store.req(p + "attention.wv_style.weight");
-            blocks[i].w13        = &store.req(p + "mlp.w13.weight");
-            blocks[i].w2         = &store.req(p + "mlp.w2.weight");
+            blocks[i].wqkvg      = &store.req_2d(p + "attention.wqkvg.weight", 4 * DIM, DIM, DMASK_LINEAR_ANY);
+            blocks[i].wo         = &store.req_2d(p + "attention.wo.weight", DIM, DIM, DMASK_LINEAR_ANY);
+            blocks[i].q_norm     = &store.req_head_norm(p + "attention.q_norm.weight", HEADS, HD);
+            blocks[i].k_norm     = &store.req_head_norm(p + "attention.k_norm.weight", HEADS, HD);
+            blocks[i].wk_text    = &store.req_2d(p + "attention.wk_text.weight", DIM, 512, DMASK_LINEAR_ANY);
+            blocks[i].wv_text    = &store.req_2d(p + "attention.wv_text.weight", DIM, 512, DMASK_LINEAR_ANY);
+            blocks[i].wk_speaker = &store.req_2d(p + "attention.wk_speaker.weight", DIM, 768, DMASK_LINEAR_ANY);
+            blocks[i].wv_speaker = &store.req_2d(p + "attention.wv_speaker.weight", DIM, 768, DMASK_LINEAR_ANY);
+            blocks[i].wk_voice   = &store.req_2d(p + "attention.wk_voice.weight", DIM, 512, DMASK_LINEAR_ANY);
+            blocks[i].wv_voice   = &store.req_2d(p + "attention.wv_voice.weight", DIM, 512, DMASK_LINEAR_ANY);
+            blocks[i].wk_style   = &store.req_2d(p + "attention.wk_style.weight", DIM, 512, DMASK_LINEAR_ANY);
+            blocks[i].wv_style   = &store.req_2d(p + "attention.wv_style.weight", DIM, 512, DMASK_LINEAR_ANY);
+            blocks[i].w13        = &store.req_2d(p + "mlp.w13.weight", 2 * MLP_DIM, DIM, DMASK_LINEAR_ANY);
+            blocks[i].w2         = &store.req_2d(p + "mlp.w2.weight", DIM, MLP_DIM, DMASK_LINEAR_ANY);
         }
     }
 
@@ -247,8 +253,10 @@ struct MeanFlowDitCpu {
 
     void ensure_rope(int S) const {
         if (S <= cached_rope_S) return;
-        float* rc = ws_rope_cos.ensure((size_t)S * 32);
-        float* rs = ws_rope_sin.ensure((size_t)S * 32);
+        // Transactional multi-buffer rebuild: never leave cached_rope_S out of sync on bad_alloc!
+        AlignedVec<float> new_cos, new_sin;
+        float* rc = new_cos.ensure((size_t)S * 32);
+        float* rs = new_sin.ensure((size_t)S * 32);
         for (int s = 0; s < S; ++s) {
             for (int k = 0; k < 32; ++k) {
                 double f = 1.0 / std::pow(10000.0, (double)(2 * k) / 64.0);
@@ -256,7 +264,30 @@ struct MeanFlowDitCpu {
                 rs[(size_t)s * 32 + k] = (float)std::sin((double)s * f);
             }
         }
+        ws_rope_cos.swap(new_cos);
+        ws_rope_sin.swap(new_sin);
         cached_rope_S = S;
+    }
+
+    void ensure_adaln(CpuOpsCtx& ops, int num_steps) const {
+        if (num_steps <= 0) throw std::invalid_argument("num_steps must be positive");
+        if (num_steps == cached_adaln_steps && ops.K == cached_adaln_k &&
+            !ws_adaln_table.empty() && (int)ws_dt_steps.size() == num_steps) return;
+        // Transactional rebuild: populate temps completely before committing cache state!
+        std::vector<float> new_t((size_t)num_steps);
+        std::vector<float> new_dt((size_t)num_steps);
+        for (int i = 0; i < num_steps; ++i) {
+            float t_cur = 1.0f - (float)i / (float)num_steps;
+            float t_nxt = 1.0f - (float)(i + 1) / (float)num_steps;
+            new_t[(size_t)i]  = t_cur;
+            new_dt[(size_t)i] = t_cur - t_nxt;
+        }
+        std::vector<float> new_table;
+        precompute_adaln(ops, new_t, new_dt, new_table);
+        ws_dt_steps.swap(new_dt);
+        ws_adaln_table.swap(new_table);
+        cached_adaln_steps = num_steps;
+        cached_adaln_k     = ops.K;
     }
 
     void sample_euler(
@@ -267,15 +298,9 @@ struct MeanFlowDitCpu {
             const ContextKV& ctx,
             std::vector<float>& lat_out,
             std::vector<float>* out_v0 = nullptr) const {
-        std::vector<float> t_steps((size_t)num_steps), dt_steps((size_t)num_steps);
-        for (int i = 0; i < num_steps; ++i) {
-            float t_cur = 1.0f - (float)i / (float)num_steps;
-            float t_nxt = 1.0f - (float)(i + 1) / (float)num_steps;
-            t_steps[(size_t)i]  = t_cur;
-            dt_steps[(size_t)i] = t_cur - t_nxt;
-        }
-        std::vector<float> adaln_table;
-        precompute_adaln(ops, t_steps, dt_steps, adaln_table);
+        ensure_adaln(ops, num_steps);
+        const std::vector<float>& adaln_table = ws_adaln_table;
+        const std::vector<float>& dt_steps    = ws_dt_steps;
         ensure_rope(S);
 
         // Reuse persistent 64B-aligned workspaces (zero per-call malloc!)
@@ -295,13 +320,13 @@ struct MeanFlowDitCpu {
 
         lat_out.assign(x_init, x_init + (size_t)S * LAT_DIM);
 
-        // Standalone initial AdaLN (slot 0) — dispatched to active ISA!
+        // Standalone initial AdaLN (slot 0) — fallback when next weight isn't BF16_PACK/I8_G80_PACK
         auto apply_adaln = [&](const float* src, int step, int slot, float* dst) {
             const float* base = adaln_table.data() + ((size_t)step * 24 + slot) * (3 * DIM);
             ops.K->dit_apply_adaln(ops.pool, src, base, base + DIM, dst, S, DIM);
         };
 
-        // FUSED Gated Residual + Next RMSNorm + Next AdaLN -> h (dispatched to active ISA!)
+        // FUSED Gated Residual + Next RMSNorm + Next AdaLN -> h (fallback path)
         auto fused_res_next_adaln = [&](int step, int res_slot, int next_slot) {
             const float* gate  = adaln_table.data() + ((size_t)step * 24 + res_slot)  * (3 * DIM) + 2 * DIM;
             const float* nbase = adaln_table.data() + ((size_t)step * 24 + next_slot) * (3 * DIM);
@@ -316,15 +341,18 @@ struct MeanFlowDitCpu {
 
         for (int step = 0; step < num_steps; ++step) {
             ops.linear(lat_out.data(), *in_w, in_b, x, S, 0.0f);
-            apply_adaln(x, step, 0, h);
+            const float* base0 = adaln_table.data() + ((size_t)step * 24 + 0) * (3 * DIM);
+            bool wqkvg_packed = ops.dit_adaln_and_pack(x, base0, base0 + DIM, *blocks[0].wqkvg, S, DIM);
+            if (!wqkvg_packed) apply_adaln(x, step, 0, h);
 
             for (int lay = 0; lay < N_LAYERS; ++lay) {
                 const auto& B = blocks[lay];
 
-                // 1. Fused QKVGate GEMM
-                ops.linear(h, *B.wqkvg, nullptr, qkvg, S, 0.0f);
+                // 1. Fused QKVGate GEMM (consumes pre-packed panel directly!)
+                if (wqkvg_packed) ops.linear_prepacked(*B.wqkvg, nullptr, qkvg, S, 0.0f);
+                else              ops.linear(h, *B.wqkvg, nullptr, qkvg, S, 0.0f);
 
-                // Fused SIMD QKV split + per-head RMSNorm + half-rotary RoPE + Kt_self packing (single barrier!)
+                // Fused SIMD QKV split + per-head RMSNorm + vectorized RoPE + Kt_self packing (single barrier!)
                 ops.dit_qkv_rope_packk(qkvg, B.q_norm->f32(), B.k_norm->f32(), rope_cos, rope_sin, Q, Kts, Vs, S, HEADS);
 
                 // 2. Zero-Copy Multi-ISA Full-FP32 Q/K Tiled FlashAttention + Fused Sigmoid Gate!
@@ -336,16 +364,24 @@ struct MeanFlowDitCpu {
 
                 ops.linear(attn, *B.wo, nullptr, sub, S, 0.0f);
 
-                // 3. FUSED Attn Residual + MLP AdaLN -> h!
-                fused_res_next_adaln(step, lay * 2 + 0, lay * 2 + 1);
+                // 3. FUSED Attn Residual + MLP AdaLN + pack_a for W13 (eliminates h DRAM round-trip + barrier!)
+                const float* gate_a = adaln_table.data() + ((size_t)step * 24 + (lay * 2 + 0)) * (3 * DIM) + 2 * DIM;
+                const float* base_m = adaln_table.data() + ((size_t)step * 24 + (lay * 2 + 1)) * (3 * DIM);
+                bool w13_packed = (((B.w13->rows() / 2) % 16) == 0) &&
+                                  ops.dit_res_adaln_and_pack(x, sub, gate_a, base_m, base_m + DIM, *B.w13, S, DIM);
+                if (!w13_packed) fused_res_next_adaln(step, lay * 2 + 0, lay * 2 + 1);
 
                 // 4. ZERO-m13 Fused W13+SwiGLU -> W2!
-                ops.linear_w13_swiglu(h, *B.w13, swi, S);
+                if (w13_packed) ops.linear_w13_swiglu_prepacked(*B.w13, swi, S);
+                else            ops.linear_w13_swiglu(h, *B.w13, swi, S);
                 ops.linear(swi, *B.w2, nullptr, sub, S, 0.0f);
 
-                // 5. FUSED MLP Residual + Next Layer Attn AdaLN (or Final Out Norm!)
+                // 5. FUSED MLP Residual + Next Layer Attn AdaLN + pack_a (or Final Out Norm!)
                 if (lay + 1 < N_LAYERS) {
-                    fused_res_next_adaln(step, lay * 2 + 1, (lay + 1) * 2 + 0);
+                    const float* gate_m = adaln_table.data() + ((size_t)step * 24 + (lay * 2 + 1)) * (3 * DIM) + 2 * DIM;
+                    const float* base_n = adaln_table.data() + ((size_t)step * 24 + ((lay + 1) * 2 + 0)) * (3 * DIM);
+                    wqkvg_packed = ops.dit_res_adaln_and_pack(x, sub, gate_m, base_n, base_n + DIM, *blocks[lay + 1].wqkvg, S, DIM);
+                    if (!wqkvg_packed) fused_res_next_adaln(step, lay * 2 + 1, (lay + 1) * 2 + 0);
                 } else {
                     fused_res_out_norm(step, lay * 2 + 1);
                 }

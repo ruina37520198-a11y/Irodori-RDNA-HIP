@@ -209,7 +209,7 @@ int main(int argc, char** argv) {
                 throw std::runtime_error(std::string("Invalid value for ") + name);
         };
         chk_f(lora_scale, 0.0f, 4.0f, "--lora-scale");
-        chk_f(sp.seconds, 0.0f, 120.0f, "--seconds");
+        chk_f(sp.seconds, 0.0f, 60.0f, "--seconds");
         chk_f(sp.duration_scale, 0.05f, 10.0f, "--duration-scale");
         chk_f(sp.cfg_scale_text, 0.0f, 30.0f, "--cfg-scale-text");
         chk_f(sp.cfg_scale_speaker, 0.0f, 30.0f, "--cfg-scale-speaker");
@@ -262,6 +262,11 @@ int main(int argc, char** argv) {
             size_t freed = engine.release_startup_encoders();
             std::fprintf(stderr, "[rdna_irodori] Released startup encoders (%.1f MiB freed -> resident GPU weights=%.1f MiB)\n",
                          freed / (1024.0 * 1024.0), engine.gpu_weights_bytes() / (1024.0 * 1024.0));
+        } else {
+            size_t pruned = engine.lora.prune_speaker_targets();
+            if (pruned > 0) {
+                std::fprintf(stderr, "[rdna_irodori] Pruned %zu cached startup speaker_encoder LoRA target(s) from runtime switcher\n", pruned);
+            }
         }
 
         if (api_mode) {

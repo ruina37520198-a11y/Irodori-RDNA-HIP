@@ -24,6 +24,16 @@
   #define RDNA_IRD_GFX11 0
 #endif
 
+#ifdef __HIP_DEVICE_COMPILE__
+  #if defined(__AMDGCN_WAVEFRONT_SIZE)
+    static_assert(__AMDGCN_WAVEFRONT_SIZE == 32, "Wave32 required");
+  #elif defined(__AMDGCN_WAVEFRONT_SIZE__)
+    static_assert(__AMDGCN_WAVEFRONT_SIZE__ == 32, "Wave32 required");
+  #else
+    static_assert(RDNA_IRD_GFX12 || RDNA_IRD_GFX11, "Wave32 RDNA 3/4 target required");
+  #endif
+#endif
+
 struct IrdHipError : public std::runtime_error {
     hipError_t code;
     IrdHipError(hipError_t c, const std::string& msg) : std::runtime_error(msg), code(c) {}

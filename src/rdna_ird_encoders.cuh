@@ -610,6 +610,11 @@ struct DurationPredictorRunner {
         blas.linear(d_hn, *scope_w, scope_b, d_alpha, S, 1, H_DIM);
 
         std::vector<float> h_tok_logits(S), h_alpha(S), h_hidden;
+        struct DurDrainGuard {
+            hipStream_t st;
+            bool active = true;
+            ~DurDrainGuard() { if (active) (void)hipStreamSynchronize(st); }
+        } dur_drain{st, true};
         HIP_CHECK(hipMemcpyAsync(h_tok_logits.data(), d_tok_logits, S * sizeof(float), hipMemcpyDeviceToHost, st));
         HIP_CHECK(hipMemcpyAsync(h_alpha.data(),      d_alpha,      S * sizeof(float), hipMemcpyDeviceToHost, st));
         if (has_any_unit) {
@@ -617,6 +622,7 @@ struct DurationPredictorRunner {
             HIP_CHECK(hipMemcpyAsync(h_hidden.data(), d_h, (size_t)S * H_DIM * sizeof(float), hipMemcpyDeviceToHost, st));
         }
         HIP_CHECK(hipStreamSynchronize(st));
+        dur_drain.active = false;
 
         // Scope tags (7 pairs)
         std::vector<std::vector<int>> scope_src(S, std::vector<int>(NUM_SCOPE_PAIRS, -1));

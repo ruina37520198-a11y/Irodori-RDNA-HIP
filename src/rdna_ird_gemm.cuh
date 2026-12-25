@@ -547,6 +547,7 @@ struct IrdBlasCtx {
         hipblasLtMatrixLayout_t bdesc = nullptr;
         hipblasLtMatrixLayout_t cdesc = nullptr;
         hipblasLtMatmulAlgo_t   algo{};
+        uint64_t                last_used = 0;
         bool                    valid = false;
 
         void release() {
@@ -575,15 +576,18 @@ struct IrdBlasCtx {
         }
     };
 
+    static constexpr size_t MAX_LT_PLANS = 512;
     rocblas_handle                handle = nullptr;
     hipblasLtHandle_t             lt_handle = nullptr;
     hipblasLtMatmulPreference_t   lt_pref = nullptr;
     void*                         d_lt_ws = nullptr;
     size_t                        lt_ws_bytes = 8u * 1024u * 1024u;
     mutable std::unordered_map<LtKey, LtPlan, LtKeyHash> lt_plans;
+    mutable uint64_t              lt_plan_clock = 0;
+    bool                          dit_tuned = false;
 
-    // 2-regime steady-clock boot-tuned preferred algorithms for W13 (7360x1280) & QKV (5120x1280)
-    // Regime 0: N in [129..256] (tuned at N=192), Regime 1: N > 512 (tuned at N=768)
+    // 4-regime steady-clock boot-tuned preferred algorithms for W13, QKVGate, W2, and Wo:
+    // Regimes: [1..128] (rep 64), [129..256] (rep 192), [257..512] (rep 384), [513..16384] (rep 768)
     // Matched by exact algo bytes inside hipblasLtMatmulAlgoGetHeuristic(..., 32) -> 0 ms runtime tuning!
     struct TunedOverride {
         int M = 0, K = 0;
@@ -599,6 +603,8 @@ struct IrdBlasCtx {
 
     void init(hipStream_t s) {
         stream = s;
+        dit_tuned = false;
+        lt_plan_clock = 0;
         ROCBLAS_CHECK(rocblas_create_handle(&handle));
         ROCBLAS_CHECK(rocblas_set_stream(handle, stream));
         if (hipblasLtCreate(&lt_handle) == HIPBLAS_STATUS_SUCCESS) {
@@ -621,6 +627,8 @@ struct IrdBlasCtx {
         for (auto& [k, pl] : lt_plans) pl.release();
         lt_plans.clear();
         lt_overrides.clear();
+        dit_tuned = false;
+        lt_plan_clock = 0;
         if (d_lt_ws) { (void)hipFree(d_lt_ws); d_lt_ws = nullptr; }
         if (lt_pref) { (void)hipblasLtMatmulPreferenceDestroy(lt_pref); lt_pref = nullptr; }
         if (lt_handle) { (void)hipblasLtDestroy(lt_handle); lt_handle = nullptr; }
@@ -628,12 +636,25 @@ struct IrdBlasCtx {
         if (handle) { rocblas_destroy_handle(handle); handle = nullptr; }
     }
 
-    // Boot-time steady-clock autotuner for the 2 critical DiT GEMM valleys (uses caller's d_ws -> 0 extra VRAM!)
+    // Reclaim oversized d_f16_scratch after extreme requests; returns true if pointer changed/freed
+    bool shrink_f16_scratch_to_base() {
+        static constexpr size_t BASE_F16_SCRATCH_LIMIT = 4ULL * 1024 * 1024; // 8 MiB
+        if (f16_scratch_elems > BASE_F16_SCRATCH_LIMIT && d_f16_scratch) {
+            (void)hipFree(d_f16_scratch);
+            d_f16_scratch = nullptr;
+            f16_scratch_elems = 0;
+            return true;
+        }
+        return false;
+    }
+
+    // Boot-time steady-clock autotuner for DiT GEMM shapes (W13, QKVGate, W2, Wo) across 4 N regimes
+    // (reuses caller's d_ws -> 0 extra VRAM!)
     void tune_dit_gemms(float* d_ws, size_t ws_bytes) {
-        if (!lt_handle || !lt_pref || !d_ws) return;
-        // Need max(7360*1280 + 1280*768 + 7360*768) * 2 bytes = ~32.2 MiB inside d_ws
+        if (!lt_handle || !lt_pref || !d_ws || dit_tuned) return;
+        // Max A: 7360*1280 (or 1280*3680), Max B: 3680*768, Max C: 7360*768 (all FP16) = ~34.2 MiB inside d_ws
         const size_t a_bytes = (size_t)7360 * 1280 * sizeof(__half);
-        const size_t b_bytes = (size_t)1280 * 768  * sizeof(__half);
+        const size_t b_bytes = (size_t)3680 * 768  * sizeof(__half);
         const size_t c_bytes = (size_t)7360 * 768  * sizeof(__half);
         const size_t off_a = 0;
         const size_t off_b = (a_bytes + 255u) & ~size_t(255u);
@@ -675,14 +696,33 @@ struct IrdBlasCtx {
         };
 
         struct Target { int M, K, rep_N, n_lo, n_hi; };
-        const Target targets[4] = {
-            {7360, 1280, 192, 129, 256},
-            {5120, 1280, 192, 129, 256},
-            {7360, 1280, 768, 513, 16384},
-            {5120, 1280, 768, 513, 16384},
+        const Target targets[16] = {
+            // Tight N regimes so small-N Split-K plans are NEVER misapplied to larger B_eff*S!
+            // Regime 0: N in [1..96] (rep 64)
+            {7360, 1280,  64,   1,    96},
+            {5120, 1280,  64,   1,    96},
+            {1280, 3680,  64,   1,    96},
+            {1280, 1280,  64,   1,    96},
+            // Regime 1: N in [97..224] (rep 160)
+            {7360, 1280, 160,  97,   224},
+            {5120, 1280, 160,  97,   224},
+            {1280, 3680, 160,  97,   224},
+            {1280, 1280, 160,  97,   224},
+            // Regime 2: N in [225..448] (rep 320)
+            {7360, 1280, 320, 225,   448},
+            {5120, 1280, 320, 225,   448},
+            {1280, 3680, 320, 225,   448},
+            {1280, 1280, 320, 225,   448},
+            // Regime 3: N in [449..16384] (rep 768)
+            {7360, 1280, 768, 449, 16384},
+            {5120, 1280, 768, 449, 16384},
+            {1280, 3680, 768, 449, 16384},
+            {1280, 1280, 768, 449, 16384},
         };
         lt_overrides.clear();
-        for (int ti = 0; ti < 4; ++ti) {
+        lt_overrides.reserve(16);
+        bool clock_warmed = false;
+        for (int ti = 0; ti < 16; ++ti) {
             const auto& tg = targets[ti];
             hipblasOperation_t opT = HIPBLAS_OP_T, opN = HIPBLAS_OP_N;
             struct DescGuard {
@@ -695,7 +735,6 @@ struct IrdBlasCtx {
                     if (md) (void)hipblasLtMatmulDescDestroy(md);
                 }
             } dg;
-            lt_overrides.reserve(lt_overrides.size() + 4);
             bool ok =
                 hipblasLtMatmulDescCreate(&dg.md, HIPBLAS_COMPUTE_32F, HIP_R_32F) == HIPBLAS_STATUS_SUCCESS &&
                 hipblasLtMatmulDescSetAttribute(dg.md, HIPBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT)) == HIPBLAS_STATUS_SUCCESS &&
@@ -704,21 +743,22 @@ struct IrdBlasCtx {
                 hipblasLtMatrixLayoutCreate(&dg.bd, HIP_R_16F, (uint64_t)tg.K, (uint64_t)tg.rep_N, (int64_t)tg.K) == HIPBLAS_STATUS_SUCCESS &&
                 hipblasLtMatrixLayoutCreate(&dg.cd, HIP_R_16F, (uint64_t)tg.M, (uint64_t)tg.rep_N, (int64_t)tg.M) == HIPBLAS_STATUS_SUCCESS;
             if (ok) {
-                hipblasLtMatmulHeuristicResult_t hres[16];
+                hipblasLtMatmulHeuristicResult_t hres[8];
                 int ret = 0;
-                if (hipblasLtMatmulAlgoGetHeuristic(lt_handle, dg.md, dg.ad, dg.bd, dg.cd, dg.cd, lt_pref, 16, hres, &ret) == HIPBLAS_STATUS_SUCCESS && ret > 1) {
-                    if (ti == 0 && hres[0].state == HIPBLAS_STATUS_SUCCESS && hres[0].workspaceSize <= lt_ws_bytes) {
-                        (void)steady_us(dg.md, dg.ad, dg.bd, dg.cd, &hres[0].algo, 8, 30); // Lock GPU boost clock once
+                if (hipblasLtMatmulAlgoGetHeuristic(lt_handle, dg.md, dg.ad, dg.bd, dg.cd, dg.cd, lt_pref, 8, hres, &ret) == HIPBLAS_STATUS_SUCCESS && ret > 1) {
+                    if (!clock_warmed && hres[0].state == HIPBLAS_STATUS_SUCCESS && hres[0].workspaceSize <= lt_ws_bytes) {
+                        (void)steady_us(dg.md, dg.ad, dg.bd, dg.cd, &hres[0].algo, 2, 6); // Lock GPU boost clock once
+                        clock_warmed = true;
                     }
                     float h0_us = 1e9f, best_us = 1e9f;
                     int best_i = 0;
-                    for (int i = 0; i < ret && i < 12; ++i) {
+                    for (int i = 0; i < ret && i < 8; ++i) {
                         if (hres[i].state != HIPBLAS_STATUS_SUCCESS || hres[i].workspaceSize > lt_ws_bytes) continue;
-                        float u = steady_us(dg.md, dg.ad, dg.bd, dg.cd, &hres[i].algo, 3, 20);
+                        float u = steady_us(dg.md, dg.ad, dg.bd, dg.cd, &hres[i].algo, 1, 3);
                         if (i == 0) h0_us = u;
                         if (u < best_us) { best_us = u; best_i = i; }
                     }
-                    if (best_i > 0 && best_us < h0_us * 0.94f) {
+                    if (best_i > 0 && best_us < h0_us * 0.92f) {
                         TunedOverride ov;
                         ov.M = tg.M; ov.K = tg.K; ov.n_lo = tg.n_lo; ov.n_hi = tg.n_hi;
                         ov.algo = hres[best_i].algo;
@@ -728,6 +768,7 @@ struct IrdBlasCtx {
                 }
             }
         }
+        dit_tuned = true;
         // Invalidate any pre-existing cached plans for overridden regimes so they adopt the tuned winners
         if (!lt_overrides.empty()) {
             for (auto& [k, pl] : lt_plans) pl.release();
@@ -755,11 +796,19 @@ struct IrdBlasCtx {
         if (!lt_handle || !lt_pref) return nullptr;
         LtKey key{M, N, K, out_f16};
         auto it = lt_plans.find(key);
-        if (it != lt_plans.end()) return it->second.valid ? &it->second : nullptr;
+        if (it != lt_plans.end()) {
+            it->second.last_used = ++lt_plan_clock;
+            return it->second.valid ? &it->second : nullptr;
+        }
 
-        if (lt_plans.size() > 256) {
-            for (auto& [k, p] : lt_plans) p.release();
-            lt_plans.clear();
+        // Single-entry LRU eviction: NEVER clears recently prewarmed plans mid-prewarm_lt_plans!
+        if (lt_plans.size() >= MAX_LT_PLANS) {
+            auto victim = lt_plans.begin();
+            for (auto vit = lt_plans.begin(); vit != lt_plans.end(); ++vit) {
+                if (vit->second.last_used < victim->second.last_used) victim = vit;
+            }
+            victim->second.release();
+            lt_plans.erase(victim);
         }
         LtPlan pl{};
         hipblasOperation_t opT = HIPBLAS_OP_T, opN = HIPBLAS_OP_N;
@@ -813,6 +862,7 @@ struct IrdBlasCtx {
         } else {
             pl.release();
         }
+        pl.last_used = ++lt_plan_clock;
         auto [ins_it, _] = lt_plans.emplace(key, pl);
         return ins_it->second.valid ? &ins_it->second : nullptr;
     }

@@ -46,19 +46,49 @@ struct ModernBertCpu {
     const CpuTensor* final_norm = nullptr;
     LayerW layers[N_LAYERS];
 
+    // Persistent 64B-aligned workspaces & cached split-half RoPE tables (zero per-call malloc!)
+    mutable AlignedVec<float> ws_x, ws_norm, ws_qkv, ws_Q, ws_Kt, ws_V, ws_wi, ws_act;
+    mutable AlignedVec<float> ws_cos_full, ws_sin_full, ws_cos_loc, ws_sin_loc;
+    mutable int cached_rope_S = 0;
+
+    void ensure_rope(int S) const {
+        if (S <= cached_rope_S) return;
+        // Transactional multi-buffer rebuild: never leave cached_rope_S out of sync on bad_alloc!
+        AlignedVec<float> new_cf, new_sf, new_cl, new_sl;
+        float* cf = new_cf.ensure((size_t)S * 32);
+        float* sf = new_sf.ensure((size_t)S * 32);
+        float* cl = new_cl.ensure((size_t)S * 32);
+        float* sl = new_sl.ensure((size_t)S * 32);
+        for (int s = 0; s < S; ++s) {
+            for (int d = 0; d < 32; ++d) {
+                double f_full = 1.0 / std::pow(160000.0, (double)(2 * d) / 64.0);
+                double f_loc  = 1.0 / std::pow(10000.0,  (double)(2 * d) / 64.0);
+                cf[(size_t)s * 32 + d] = (float)std::cos((double)s * f_full);
+                sf[(size_t)s * 32 + d] = (float)std::sin((double)s * f_full);
+                cl[(size_t)s * 32 + d] = (float)std::cos((double)s * f_loc);
+                sl[(size_t)s * 32 + d] = (float)std::sin((double)s * f_loc);
+            }
+        }
+        ws_cos_full.swap(new_cf);
+        ws_sin_full.swap(new_sf);
+        ws_cos_loc.swap(new_cl);
+        ws_sin_loc.swap(new_sl);
+        cached_rope_S = S;
+    }
+
     void bind(const IcpuModelStore& store, const std::string& prefix) {
         std::string b = prefix + ".backbone.";
-        tok_emb    = &store.req(b + "embeddings.tok_embeddings.weight");
-        emb_norm   = &store.req(b + "embeddings.norm.weight");
-        final_norm = &store.req(b + "final_norm.weight");
+        tok_emb    = &store.req_2d(b + "embeddings.tok_embeddings.weight", 0, H_DIM, DMASK_EMB_ANY);
+        emb_norm   = &store.req_1d(b + "embeddings.norm.weight", H_DIM);
+        final_norm = &store.req_1d(b + "final_norm.weight", H_DIM);
         for (int i = 0; i < N_LAYERS; ++i) {
             std::string lp = b + "layers." + std::to_string(i) + ".";
-            layers[i].attn_norm = (i == 0) ? nullptr : &store.req(lp + "attn_norm.weight");
-            layers[i].Wqkv      = &store.req(lp + "attn.Wqkv.weight");
-            layers[i].Wo        = &store.req(lp + "attn.Wo.weight");
-            layers[i].mlp_norm  = &store.req(lp + "mlp_norm.weight");
-            layers[i].Wi        = &store.req(lp + "mlp.Wi.weight");
-            layers[i].mlp_Wo    = &store.req(lp + "mlp.Wo.weight");
+            layers[i].attn_norm = (i == 0) ? nullptr : &store.req_1d(lp + "attn_norm.weight", H_DIM);
+            layers[i].Wqkv      = &store.req_2d(lp + "attn.Wqkv.weight", 3 * H_DIM, H_DIM, DMASK_LINEAR_ANY);
+            layers[i].Wo        = &store.req_2d(lp + "attn.Wo.weight", H_DIM, H_DIM, DMASK_LINEAR_ANY);
+            layers[i].mlp_norm  = &store.req_1d(lp + "mlp_norm.weight", H_DIM);
+            layers[i].Wi        = &store.req_2d(lp + "mlp.Wi.weight", 2 * FF_DIM, H_DIM, DMASK_LINEAR_ANY);
+            layers[i].mlp_Wo    = &store.req_2d(lp + "mlp.Wo.weight", H_DIM, FF_DIM, DMASK_LINEAR_ANY);
             layers[i].is_full   = (i % 3 == 0);
         }
     }
@@ -70,99 +100,66 @@ struct ModernBertCpu {
         if (S <= 0) return;
 
         const int vocab_sz = tok_emb->rows();
-        std::vector<float> x((size_t)S * H_DIM);
-        std::vector<float> norm((size_t)S * H_DIM);
-        std::vector<float> qkv((size_t)S * (3 * H_DIM));
-        std::vector<float> Q((size_t)HEADS * S * HD);
-        std::vector<float> K((size_t)HEADS * S * HD);
-        std::vector<float> V((size_t)HEADS * S * HD);
-        std::vector<float> wi((size_t)S * (2 * FF_DIM));
-        std::vector<float> act((size_t)S * FF_DIM);
+        const int n_kb     = (S + 15) / 16;
+        float* x    = ws_x.ensure((size_t)S * H_DIM);
+        float* norm = ws_norm.ensure((size_t)S * H_DIM);
+        float* qkv  = ws_qkv.ensure((size_t)S * (3 * H_DIM));
+        float* Q    = ws_Q.ensure((size_t)HEADS * S * HD);
+        float* Kt   = ws_Kt.ensure((size_t)HEADS * n_kb * HD * 16);
+        float* V    = ws_V.ensure((size_t)HEADS * S * HD);
+        float* wi   = ws_wi.ensure((size_t)S * (2 * FF_DIM));
+        float* act  = ws_act.ensure((size_t)S * FF_DIM);
 
-        // Embedding lookup (BF16_RAW or F32) + emb_norm
-        for (int s = 0; s < S; ++s) {
-            int id = std::max(0, std::min(vocab_sz - 1, ids[(size_t)s]));
-            float* dst = norm.data() + (size_t)s * H_DIM;
-            if (tok_emb->dtype == DTYPE_BF16_RAW) {
-                const uint16_t* row = tok_emb->bf16() + (size_t)id * H_DIM;
-                for (int d = 0; d < H_DIM; ++d) dst[d] = bf16_to_f32(row[d]);
-            } else {
-                std::memcpy(dst, tok_emb->f32() + (size_t)id * H_DIM, H_DIM * sizeof(float));
+        // Embedding lookup (BF16_RAW or F32) + emb_norm (parallelized for S >= 16)
+        auto run_emb = [&](int, int s0, int s1) {
+            const float* enw = emb_norm->f32();
+            for (int s = s0; s < s1; ++s) {
+                int id = std::max(0, std::min(vocab_sz - 1, ids[(size_t)s]));
+                float* dst = norm + (size_t)s * H_DIM;
+                if (tok_emb->dtype == DTYPE_BF16_RAW) {
+                    const uint16_t* row = tok_emb->bf16() + (size_t)id * H_DIM;
+                    for (int d = 0; d < H_DIM; ++d) dst[d] = bf16_to_f32(row[d]);
+                } else {
+                    std::memcpy(dst, tok_emb->f32() + (size_t)id * H_DIM, H_DIM * sizeof(float));
+                }
+                ops.layernorm_nobias_row(dst, enw, x + (size_t)s * H_DIM, H_DIM, NORM_EPS);
             }
-            ops.layernorm_nobias_row(dst, emb_norm->f32(), x.data() + (size_t)s * H_DIM, H_DIM, NORM_EPS);
-        }
+        };
+        if (S >= 16) ops.pool.parallel_for(S, run_emb);
+        else run_emb(0, 0, S);
 
-        // Precompute split-half RoPE tables for full (theta=160000) & sliding (theta=10000)
-        std::vector<float> cos_full((size_t)S * 32), sin_full((size_t)S * 32);
-        std::vector<float> cos_loc((size_t)S * 32),  sin_loc((size_t)S * 32);
-        for (int s = 0; s < S; ++s) {
-            for (int d = 0; d < 32; ++d) {
-                double f_full = 1.0 / std::pow(160000.0, (double)(2 * d) / 64.0);
-                double f_loc  = 1.0 / std::pow(10000.0,  (double)(2 * d) / 64.0);
-                cos_full[(size_t)s * 32 + d] = (float)std::cos((double)s * f_full);
-                sin_full[(size_t)s * 32 + d] = (float)std::sin((double)s * f_full);
-                cos_loc[(size_t)s * 32 + d]  = (float)std::cos((double)s * f_loc);
-                sin_loc[(size_t)s * 32 + d]  = (float)std::sin((double)s * f_loc);
-            }
-        }
+        ensure_rope(S);
+        const float* cos_full = ws_cos_full.data();
+        const float* sin_full = ws_sin_full.data();
+        const float* cos_loc  = ws_cos_loc.data();
+        const float* sin_loc  = ws_sin_loc.data();
 
         for (int i = 0; i < N_LAYERS; ++i) {
             const auto& L = layers[i];
-            const float* attn_in = x.data();
+            const float* attn_in = x;
             if (L.attn_norm) {
-                for (int s = 0; s < S; ++s) {
-                    ops.layernorm_nobias_row(x.data() + (size_t)s * H_DIM, L.attn_norm->f32(),
-                                             norm.data() + (size_t)s * H_DIM, H_DIM, NORM_EPS);
-                }
-                attn_in = norm.data();
+                ops.layernorm_nobias_rows(x, L.attn_norm->f32(), norm, S, H_DIM, NORM_EPS);
+                attn_in = norm;
             }
 
-            ops.linear(attn_in, *L.Wqkv, nullptr, qkv.data(), S, 0.0f);
+            ops.linear(attn_in, *L.Wqkv, nullptr, qkv, S, 0.0f);
 
-            // Split QKV [S, 3*768] -> head-major Q, K, V [12, S, 64] + split-half RoPE!
-            const float* ctab = L.is_full ? cos_full.data() : cos_loc.data();
-            const float* stab = L.is_full ? sin_full.data() : sin_loc.data();
-            for (int s = 0; s < S; ++s) {
-                const float* row = qkv.data() + (size_t)s * (3 * H_DIM);
-                const float* cs = ctab + (size_t)s * 32;
-                const float* sn = stab + (size_t)s * 32;
-                for (int h = 0; h < HEADS; ++h) {
-                    const float* rq = row + 0 * H_DIM + h * HD;
-                    const float* rk = row + 1 * H_DIM + h * HD;
-                    const float* rv = row + 2 * H_DIM + h * HD;
-                    float* dq = Q.data() + ((size_t)h * S + s) * HD;
-                    float* dk = K.data() + ((size_t)h * S + s) * HD;
-                    float* dv = V.data() + ((size_t)h * S + s) * HD;
-                    for (int d = 0; d < 32; ++d) {
-                        float q0 = rq[d], q1 = rq[d + 32];
-                        dq[d]      = q0 * cs[d] - q1 * sn[d];
-                        dq[d + 32] = q1 * cs[d] + q0 * sn[d];
-                        float k0 = rk[d], k1 = rk[d + 32];
-                        dk[d]      = k0 * cs[d] - k1 * sn[d];
-                        dk[d + 32] = k1 * cs[d] + k0 * sn[d];
-                    }
-                    std::memcpy(dv, rv, HD * sizeof(float));
-                }
-            }
+            // Parallel SIMD fused QKV split + split-half RoPE + Kt_t16 pack (eliminates K buffer & 25 barriers!)
+            const float* ctab = L.is_full ? cos_full : cos_loc;
+            const float* stab = L.is_full ? sin_full : sin_loc;
+            ops.mb_qkv_rope_packk(qkv, ctab, stab, Q, Kt, V, S, HEADS);
 
-            ops.sdpa_f32(Q.data(), K.data(), V.data(), norm.data(),
-                         S, S, HEADS, HEADS, HD, L.is_full ? 0 : LOCAL_HALF);
-            ops.linear(norm.data(), *L.Wo, nullptr, x.data(), S, 1.0f);
+            ops.sdpa_f32_prepacked_k(Q, Kt, V, norm, S, S, HEADS, HEADS, HD, L.is_full ? 0 : LOCAL_HALF);
+            ops.linear(norm, *L.Wo, nullptr, x, S, 1.0f);
 
-            // MLP (LayerNorm -> Wi -> GeGLU-erf -> Wo + residual)
-            for (int s = 0; s < S; ++s) {
-                ops.layernorm_nobias_row(x.data() + (size_t)s * H_DIM, L.mlp_norm->f32(),
-                                         norm.data() + (size_t)s * H_DIM, H_DIM, NORM_EPS);
-            }
-            ops.linear(norm.data(), *L.Wi, nullptr, wi.data(), S, 0.0f);
-            ops.geglu_erf_rows(wi.data(), act.data(), S, FF_DIM);
-            ops.linear(act.data(), *L.mlp_Wo, nullptr, x.data(), S, 1.0f);
+            // MLP (Parallel LayerNorm -> Wi -> GeGLU-erf -> Wo + residual)
+            ops.layernorm_nobias_rows(x, L.mlp_norm->f32(), norm, S, H_DIM, NORM_EPS);
+            ops.linear(norm, *L.Wi, nullptr, wi, S, 0.0f);
+            ops.geglu_erf_rows(wi, act, S, FF_DIM);
+            ops.linear(act, *L.mlp_Wo, nullptr, x, S, 1.0f);
         }
 
-        for (int s = 0; s < S; ++s) {
-            ops.layernorm_nobias_row(x.data() + (size_t)s * H_DIM, final_norm->f32(),
-                                     out.data() + (size_t)s * H_DIM, H_DIM, NORM_EPS);
-        }
+        ops.layernorm_nobias_rows(x, final_norm->f32(), out.data(), S, H_DIM, NORM_EPS);
     }
 };
 
@@ -175,31 +172,32 @@ struct ConditionProjectorCpu {
     const CpuTensor *res_up_w = nullptr, *res_up_b = nullptr;
     const CpuTensor *res_dn_w = nullptr, *res_dn_b = nullptr;
     const CpuTensor *out_norm = nullptr;
+    mutable AlignedVec<float> ws_proj, ws_rn, ws_up;
 
     void bind(const IcpuModelStore& store, const std::string& enc_name, const std::string& norm_name) {
-        proj_w   = &store.req(enc_name + ".projector.weight");
-        proj_b   = &store.req(enc_name + ".projector.bias");
-        res_norm = &store.req(enc_name + ".residual_norm.weight");
-        res_up_w = &store.req(enc_name + ".residual_up.weight");
-        res_up_b = &store.req(enc_name + ".residual_up.bias");
-        res_dn_w = &store.req(enc_name + ".residual_down.weight");
-        res_dn_b = &store.req(enc_name + ".residual_down.bias");
-        out_norm = &store.req(norm_name + ".weight");
+        proj_w   = &store.req_2d(enc_name + ".projector.weight", 512, 768, DMASK_LINEAR_ANY);
+        proj_b   = &store.req_1d(enc_name + ".projector.bias", 512);
+        res_norm = &store.req_1d(enc_name + ".residual_norm.weight", 768);
+        res_up_w = &store.req_2d(enc_name + ".residual_up.weight", 1024, 768, DMASK_LINEAR_ANY);
+        res_up_b = &store.req_1d(enc_name + ".residual_up.bias", 1024);
+        res_dn_w = &store.req_2d(enc_name + ".residual_down.weight", 512, 1024, DMASK_LINEAR_ANY);
+        res_dn_b = &store.req_1d(enc_name + ".residual_down.bias", 512);
+        out_norm = &store.req_1d(norm_name + ".weight", 512);
     }
 
     void forward(CpuOpsCtx& ops, const float* in, int S, std::vector<float>& out) const {
         out.assign((size_t)S * 512, 0.0f);
         if (S <= 0) return;
-        std::vector<float> proj((size_t)S * 512);
-        std::vector<float> rn((size_t)S * 768);
-        std::vector<float> up((size_t)S * 1024);
+        float* proj = ws_proj.ensure((size_t)S * 512);
+        float* rn   = ws_rn.ensure((size_t)S * 768);
+        float* up   = ws_up.ensure((size_t)S * 1024);
 
-        ops.linear(in, *proj_w, proj_b, proj.data(), S, 0.0f);
-        ops.rmsnorm_rows(in, res_norm->f32(), rn.data(), S, 768, 1e-5f);
-        ops.linear(rn.data(), *res_up_w, res_up_b, up.data(), S, 0.0f);
-        silu_inplace(up.data(), up.size());
-        ops.linear(up.data(), *res_dn_w, res_dn_b, proj.data(), S, 1.0f);
-        ops.rmsnorm_rows(proj.data(), out_norm->f32(), out.data(), S, 512, 1e-5f);
+        ops.linear(in, *proj_w, proj_b, proj, S, 0.0f);
+        ops.rmsnorm_rows(in, res_norm->f32(), rn, S, 768, 1e-5f);
+        ops.linear(rn, *res_up_w, res_up_b, up, S, 0.0f);
+        silu_inplace(up, (size_t)S * 1024);
+        ops.linear(up, *res_dn_w, res_dn_b, proj, S, 1.0f);
+        ops.rmsnorm_rows(proj, out_norm->f32(), out.data(), S, 512, 1e-5f);
     }
 };
 
@@ -229,19 +227,19 @@ struct LatentEncoderCpu {
     BlockW blocks[N_LAYERS];
 
     void bind(const IcpuModelStore& store, const std::string& enc_name, const std::string& norm_name) {
-        in_w     = &store.req(enc_name + ".in_proj.weight");
-        in_b     = &store.req(enc_name + ".in_proj.bias");
-        out_norm = &store.req(norm_name + ".weight");
+        in_w     = &store.req_2d(enc_name + ".in_proj.weight", DIM, 128, DMASK_LINEAR_ANY);
+        in_b     = &store.req_1d(enc_name + ".in_proj.bias", DIM);
+        out_norm = &store.req_1d(norm_name + ".weight", DIM);
         for (int i = 0; i < N_LAYERS; ++i) {
             std::string p = enc_name + ".blocks." + std::to_string(i) + ".";
-            blocks[i].attn_norm = &store.req(p + "attention_norm.weight");
-            blocks[i].wqkvg     = &store.req(p + "attention.wqkvg.weight");
-            blocks[i].wo        = &store.req(p + "attention.wo.weight");
-            blocks[i].q_norm    = &store.req(p + "attention.q_norm.weight");
-            blocks[i].k_norm    = &store.req(p + "attention.k_norm.weight");
-            blocks[i].mlp_norm  = &store.req(p + "mlp_norm.weight");
-            blocks[i].w13       = &store.req(p + "mlp.w13.weight");
-            blocks[i].w2        = &store.req(p + "mlp.w2.weight");
+            blocks[i].attn_norm = &store.req_1d(p + "attention_norm.weight", DIM);
+            blocks[i].wqkvg     = &store.req_2d(p + "attention.wqkvg.weight", 4 * DIM, DIM, DMASK_LINEAR_ANY);
+            blocks[i].wo        = &store.req_2d(p + "attention.wo.weight", DIM, DIM, DMASK_LINEAR_ANY);
+            blocks[i].q_norm    = &store.req_head_norm(p + "attention.q_norm.weight", HEADS, HD);
+            blocks[i].k_norm    = &store.req_head_norm(p + "attention.k_norm.weight", HEADS, HD);
+            blocks[i].mlp_norm  = &store.req_1d(p + "mlp_norm.weight", DIM);
+            blocks[i].w13       = &store.req_2d(p + "mlp.w13.weight", 2 * MLP_DIM, DIM, DMASK_LINEAR_ANY);
+            blocks[i].w2        = &store.req_2d(p + "mlp.w2.weight", DIM, MLP_DIM, DMASK_LINEAR_ANY);
         }
     }
 
@@ -368,29 +366,29 @@ struct DurationPredictorCpu {
 
     void bind(const IcpuModelStore& store) {
         std::string p = "duration_predictor.";
-        null_speaker = &store.req(p + "null_speaker");
-        in_w         = &store.req(p + "token_input_proj.weight");
-        in_b         = &store.req(p + "token_input_proj.bias");
+        null_speaker = &store.req_1d(p + "null_speaker", 768);
+        in_w         = &store.req_2d(p + "token_input_proj.weight", H_DIM, 512, DMASK_LINEAR_ANY);
+        in_b         = &store.req_1d(p + "token_input_proj.bias", H_DIM);
         for (int i = 0; i < N_LAYERS; ++i) {
             std::string bp = p + "token_blocks." + std::to_string(i) + ".";
-            blocks[i].norm        = &store.req(bp + "norm.weight");
-            blocks[i].mod_w       = &store.req(bp + "modulation.weight");
-            blocks[i].mod_b       = &store.req(bp + "modulation.bias");
-            blocks[i].voice_mod_w = &store.req(bp + "voice_modulation.weight");
-            blocks[i].style_mod_w = &store.req(bp + "style_modulation.weight");
-            blocks[i].w1          = &store.req(bp + "mlp.w1.weight");
-            blocks[i].w2          = &store.req(bp + "mlp.w2.weight");
-            blocks[i].w3          = &store.req(bp + "mlp.w3.weight");
+            blocks[i].norm        = &store.req_1d(bp + "norm.weight", H_DIM);
+            blocks[i].mod_w       = &store.req_2d(bp + "modulation.weight", 3 * H_DIM, 768, DMASK_LINEAR_ANY);
+            blocks[i].mod_b       = &store.req_1d(bp + "modulation.bias", 3 * H_DIM);
+            blocks[i].voice_mod_w = &store.req_2d(bp + "voice_modulation.weight", 3 * H_DIM, 512, DMASK_LINEAR_ANY);
+            blocks[i].style_mod_w = &store.req_2d(bp + "style_modulation.weight", 3 * H_DIM, 512, DMASK_LINEAR_ANY);
+            blocks[i].w1          = &store.req_2d(bp + "mlp.w1.weight", H_DIM, H_DIM, DMASK_LINEAR_ANY);
+            blocks[i].w2          = &store.req_2d(bp + "mlp.w2.weight", H_DIM, H_DIM, DMASK_LINEAR_ANY);
+            blocks[i].w3          = &store.req_2d(bp + "mlp.w3.weight", H_DIM, H_DIM, DMASK_LINEAR_ANY);
         }
-        tok_out_norm = &store.req(p + "token_out_norm.weight");
-        tok_out_w    = &store.req(p + "token_out_proj.weight");
-        tok_out_b    = &store.req(p + "token_out_proj.bias");
-        scope_norm   = &store.req(p + "scope_rate_norm.weight");
-        scope_w      = &store.req(p + "scope_rate_out_proj.weight");
-        scope_b      = &store.req(p + "scope_rate_out_proj.bias");
-        unit_norm    = &store.req(p + "unit_out_norm.weight");
-        unit_w       = &store.req(p + "unit_out_proj.weight");
-        unit_b       = &store.req(p + "unit_out_proj.bias");
+        tok_out_norm = &store.req_1d(p + "token_out_norm.weight", H_DIM);
+        tok_out_w    = &store.req_2d(p + "token_out_proj.weight", 1, H_DIM, DMASK_LINEAR_ANY);
+        tok_out_b    = &store.req_1d(p + "token_out_proj.bias", 1);
+        scope_norm   = &store.req_1d(p + "scope_rate_norm.weight", H_DIM);
+        scope_w      = &store.req_2d(p + "scope_rate_out_proj.weight", 1, H_DIM, DMASK_LINEAR_ANY);
+        scope_b      = &store.req_1d(p + "scope_rate_out_proj.bias", 1);
+        unit_norm    = &store.req_1d(p + "unit_out_norm.weight", H_DIM);
+        unit_w       = &store.req_2d(p + "unit_out_proj.weight", 1, H_DIM, DMASK_F32);
+        unit_b       = &store.req_1d(p + "unit_out_proj.bias", 1);
         bracket_codes = &store.bracket_codes;
     }
 

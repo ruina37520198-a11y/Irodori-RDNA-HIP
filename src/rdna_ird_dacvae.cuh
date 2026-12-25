@@ -116,12 +116,15 @@ void dac_snake_tc_f4_kernel(
         __fmaf_rn(s3 * s3, ia.w, xv.w));
 }
 
-// Coalesced float4 Fused Bias + Snake1d: v = x + bias; y = v + inv_alpha * sin^2(alpha * v)
-// 100% FP32 bit-exact with separate ird_add_bias_kernel + dac_snake_tc_f4_kernel, cutting 2 global passes per ResUnit!
+// Coalesced float4 Fused Multi-Bias + Snake1d: v = x + sum(biases); y = v + inv_alpha * sin^2(alpha * v)
+// Eliminates all separate .c1 ird_add_bias_kernel passes (~330 MiB/chunk DRAM traffic) while staying 100% FP32!
+template <int N_BIAS>
 __global__ __launch_bounds__(256, 4)
-void dac_bias_snake_tc_f4_kernel(
+void dac_bias_snake_multi_tc_f4_kernel(
         const float4* __restrict__ x,
-        const float4* __restrict__ bias,
+        const float4* __restrict__ b0,
+        const float4* __restrict__ b1,
+        const float4* __restrict__ b2,
         const float4* __restrict__ alpha,
         const float4* __restrict__ inv_alpha,
         float4* __restrict__ y,
@@ -131,8 +134,18 @@ void dac_bias_snake_tc_f4_kernel(
     if (idx >= tot) return;
     int c4 = (int)(idx % C4);
     float4 xv = x[idx];
-    float4 bv = bias[c4];
-    xv.x += bv.x; xv.y += bv.y; xv.z += bv.z; xv.w += bv.w;
+    if constexpr (N_BIAS >= 1) {
+        float4 bv = b0[c4];
+        xv.x += bv.x; xv.y += bv.y; xv.z += bv.z; xv.w += bv.w;
+    }
+    if constexpr (N_BIAS >= 2) {
+        float4 bv = b1[c4];
+        xv.x += bv.x; xv.y += bv.y; xv.z += bv.z; xv.w += bv.w;
+    }
+    if constexpr (N_BIAS >= 3) {
+        float4 bv = b2[c4];
+        xv.x += bv.x; xv.y += bv.y; xv.z += bv.z; xv.w += bv.w;
+    }
     float4 a  = alpha[c4];
     float4 ia = inv_alpha[c4];
     float s0 = sinf(xv.x * a.x), s1 = sinf(xv.y * a.y);
@@ -148,6 +161,13 @@ __global__ __launch_bounds__(256, 4)
 void dac_tanh_kernel(float* __restrict__ x, size_t n) {
     size_t i = (size_t)blockIdx.x * 256 + threadIdx.x;
     if (i < n) x[i] = tanhf(x[i]);
+}
+
+// Fused scalar bias + tanh for final mono output conv (C_out = 1)
+__global__ __launch_bounds__(256, 4)
+void dac_bias_tanh_kernel(float* __restrict__ x, const float* __restrict__ bias1, size_t n) {
+    size_t i = (size_t)blockIdx.x * 256 + threadIdx.x;
+    if (i < n) x[i] = tanhf(x[i] + bias1[0]);
 }
 
 // Slice first 32 channels (mean) from [T, 64] -> [T, 32]
@@ -187,10 +207,40 @@ struct DacvaeRunner {
     hipEvent_t ev_pcm[2]    = {nullptr, nullptr};
     size_t     pcm_pin_cap  = 0;
 
+    // Persistent FP32 Chunk HIP Graph cache for reusable fixed chunk sizes (28f first-chunk, 56f steady-state, 46f host-first)
+    static constexpr int MAX_DEC_GRAPHS = 4;
+    struct DecodeGraphEntry {
+        int cf = 0;
+        const float* d_buf_a = nullptr;
+        const float* d_buf_b = nullptr;
+        const float* d_res_a = nullptr;
+        const float* d_col   = nullptr;
+        const float* d_lat_in = nullptr;
+        const void*  store_arena = nullptr;
+        hipGraphExec_t exec = nullptr;
+        int fail_cnt = 0;
+    };
+    DecodeGraphEntry dec_graphs[MAX_DEC_GRAPHS];
+
     DacvaeRunner() = default;
     DacvaeRunner(const DacvaeRunner&) = delete;
     DacvaeRunner& operator=(const DacvaeRunner&) = delete;
     ~DacvaeRunner() { destroy(); }
+
+    void clear_decode_graphs(hipStream_t st = nullptr) {
+        bool any = false;
+        for (int i = 0; i < MAX_DEC_GRAPHS; ++i) {
+            if (dec_graphs[i].exec) { any = true; break; }
+        }
+        if (any && st) (void)hipStreamSynchronize(st);
+        for (int i = 0; i < MAX_DEC_GRAPHS; ++i) {
+            if (dec_graphs[i].exec) {
+                (void)hipGraphExecDestroy(dec_graphs[i].exec);
+                dec_graphs[i].exec = nullptr;
+            }
+            dec_graphs[i] = DecodeGraphEntry{};
+        }
+    }
 
     void release_pinned() {
         for (int i = 0; i < 2; ++i) {
@@ -217,6 +267,7 @@ struct DacvaeRunner {
     }
 
     void destroy() {
+        clear_decode_graphs();
         release_pinned();
         if (owned_scratch) {
             if (d_buf_a)  (void)hipFree(d_buf_a);
@@ -231,6 +282,7 @@ struct DacvaeRunner {
     }
 
     void bind(const RdacModelStore& s) {
+        if (store != &s) clear_decode_graphs();
         store = &s;
     }
 
@@ -250,11 +302,19 @@ struct DacvaeRunner {
         size_t a = align64(max_act);
         size_t c = align64(max_col);
         size_t l = align64(max_lat);
-        d_buf_a  = ext_ws;
-        d_buf_b  = d_buf_a + a;
-        d_res_a  = d_buf_b + a;
-        d_col    = d_res_a + a;
-        d_lat_in = d_col   + c;
+        float* na = ext_ws;
+        float* nb = na + a;
+        float* nr = nb + a;
+        float* nc = nr + a;
+        float* nl = nc + c;
+        if (na != d_buf_a || nb != d_buf_b || nr != d_res_a || nc != d_col || nl != d_lat_in) {
+            clear_decode_graphs();
+        }
+        d_buf_a  = na;
+        d_buf_b  = nb;
+        d_res_a  = nr;
+        d_col    = nc;
+        d_lat_in = nl;
         buf_cap  = a;
         col_cap  = c;
         lat_cap  = l;
@@ -263,10 +323,12 @@ struct DacvaeRunner {
 
     void ensure_scratch(size_t max_act_floats, size_t max_col_floats) {
         if (!owned_scratch) {
+            clear_decode_graphs();
             d_buf_a = d_buf_b = d_res_a = d_col = d_lat_in = nullptr;
             buf_cap = col_cap = lat_cap = 0;
         }
         if (max_act_floats > buf_cap || !d_buf_a || !d_buf_b || !d_res_a) {
+            clear_decode_graphs();
             if (d_buf_a) { (void)hipFree(d_buf_a); d_buf_a = nullptr; }
             if (d_buf_b) { (void)hipFree(d_buf_b); d_buf_b = nullptr; }
             if (d_res_a) { (void)hipFree(d_res_a); d_res_a = nullptr; }
@@ -286,6 +348,7 @@ struct DacvaeRunner {
             owned_scratch = true;
         }
         if (max_col_floats > col_cap || !d_col) {
+            clear_decode_graphs();
             if (d_col) { (void)hipFree(d_col); d_col = nullptr; }
             col_cap = 0;
             float* nc = nullptr;
@@ -308,19 +371,31 @@ struct DacvaeRunner {
             reinterpret_cast<float4*>(out), C4, T);
     }
 
-    void run_bias_snake(hipStream_t st, const std::string& bias_name, const std::string& snake_name,
-                        const float* in, float* out, int T, int C) const {
-        const auto& b  = store->req(bias_name);
+    template <int N_BIAS>
+    void run_bias_snake_multi(
+            hipStream_t st,
+            const std::string& b0_name,
+            const char* b1_name,
+            const char* b2_name,
+            const std::string& snake_name,
+            const float* in, float* out, int T, int C) const {
+        const float4* p0 = reinterpret_cast<const float4*>(store->req(b0_name).f32());
+        const float4* p1 = (N_BIAS >= 2) ? reinterpret_cast<const float4*>(store->req(b1_name).f32()) : nullptr;
+        const float4* p2 = (N_BIAS >= 3) ? reinterpret_cast<const float4*>(store->req(b2_name).f32()) : nullptr;
         const auto& a  = store->req(snake_name + ".a");
         const auto& ia = store->req(snake_name + ".ia");
         int C4 = C >> 2;
         size_t tot = (size_t)T * C4;
-        dac_bias_snake_tc_f4_kernel<<<(int)((tot + 255) / 256), 256, 0, st>>>(
-            reinterpret_cast<const float4*>(in),
-            reinterpret_cast<const float4*>(b.f32()),
+        dac_bias_snake_multi_tc_f4_kernel<N_BIAS><<<(int)((tot + 255) / 256), 256, 0, st>>>(
+            reinterpret_cast<const float4*>(in), p0, p1, p2,
             reinterpret_cast<const float4*>(a.f32()),
             reinterpret_cast<const float4*>(ia.f32()),
             reinterpret_cast<float4*>(out), C4, T);
+    }
+
+    void run_bias_snake(hipStream_t st, const std::string& bias_name, const std::string& snake_name,
+                        const float* in, float* out, int T, int C) const {
+        run_bias_snake_multi<1>(st, bias_name, nullptr, nullptr, snake_name, in, out, T, C);
     }
 
     // Channel-last Conv1d: x [T_in, C_in] -> y [T_out, C_out], strip-tiled to keep d_col <= col_cap
@@ -414,23 +489,172 @@ struct DacvaeRunner {
         }
     }
 
-    void run_resunit(
+    // Run 3 stacked ResUnits (r0, r1, r2) with deferred .c1 bias fusion into the subsequent Snake1d!
+    // Eliminates ALL 3 .c1 ird_add_bias_kernel global read+write passes while keeping 100% FP32 accuracy!
+    // Caller must fuse (bp.r0.c1.b + bp.r1.c1.b + bp.r2.c1.b) into the immediately following Snake1d!
+    void run_resunit_triplet_fused(
             IrdBlasCtx& blas,
-            const std::string& prefix,
-            float* x,          // [T, C] in/out
-            float* scratch_b,  // [T, C] dead ping-pong buffer reused as res_b (saves 1 full activation buffer!)
-            int T, int C, int dil) const {
+            const std::string& bp,
+            float* x,          // [T, C] in/out (residual omits r0.c1.b+r1.c1.b+r2.c1.b, fused into next Snake!)
+            float* scratch_b,  // [T, C] dead ping-pong buffer
+            int T, int C) const {
         hipStream_t st = blas.stream;
-        int pad = 3 * dil; // (7 - 1) * dil / 2
-        run_snake(st, prefix + ".s0", x, d_res_a, T, C);
-        run_conv1d(blas, prefix + ".c0", d_res_a, scratch_b, T, C, C, 7, 1, dil, pad, false, /*skip_bias=*/true);
-        run_bias_snake(st, prefix + ".c0.b", prefix + ".s1", scratch_b, d_res_a, T, C);
-        run_conv1d(blas, prefix + ".c1", d_res_a, x, T, C, C, 1, 1, 1, 0, true); // + residual x!
+        const int dils[3] = {1, 3, 9};
+        const std::string r0 = bp + ".r0";
+        const std::string r1 = bp + ".r1";
+        const std::string r2 = bp + ".r2";
+        const std::string b0 = r0 + ".c1.b";
+        const std::string b1 = r1 + ".c1.b";
+
+        // r0: plain s0 -> c0(no bias) -> bias+s1 -> c1(residual, no bias)
+        run_snake(st, r0 + ".s0", x, d_res_a, T, C);
+        run_conv1d(blas, r0 + ".c0", d_res_a, scratch_b, T, C, C, 7, 1, dils[0], 3 * dils[0], false, true);
+        run_bias_snake(st, r0 + ".c0.b", r0 + ".s1", scratch_b, d_res_a, T, C);
+        run_conv1d(blas, r0 + ".c1", d_res_a, x, T, C, C, 1, 1, 1, 0, true, true);
+
+        // r1: (x + r0.c1.b) -> s0 -> c0(no bias) -> bias+s1 -> c1(residual, no bias)
+        run_bias_snake_multi<1>(st, b0, nullptr, nullptr, r1 + ".s0", x, d_res_a, T, C);
+        run_conv1d(blas, r1 + ".c0", d_res_a, scratch_b, T, C, C, 7, 1, dils[1], 3 * dils[1], false, true);
+        run_bias_snake(st, r1 + ".c0.b", r1 + ".s1", scratch_b, d_res_a, T, C);
+        run_conv1d(blas, r1 + ".c1", d_res_a, x, T, C, C, 1, 1, 1, 0, true, true);
+
+        // r2: (x + r0.c1.b + r1.c1.b) -> s0 -> c0(no bias) -> bias+s1 -> c1(residual, no bias)
+        run_bias_snake_multi<2>(st, b0, b1.c_str(), nullptr, r2 + ".s0", x, d_res_a, T, C);
+        run_conv1d(blas, r2 + ".c0", d_res_a, scratch_b, T, C, C, 7, 1, dils[2], 3 * dils[2], false, true);
+        run_bias_snake(st, r2 + ".c0.b", r2 + ".s1", scratch_b, d_res_a, T, C);
+        run_conv1d(blas, r2 + ".c1", d_res_a, x, T, C, C, 1, 1, 1, 0, true, true);
+    }
+
+    // Pure GPU compute body of 1 decode chunk: reads d_lat_in [cf, 32], writes mono waveform [cf*1920] into d_buf_a!
+    void run_decode_core(IrdBlasCtx& blas, int cf) const {
+        const int dec_strides[4] = {12, 10, 8, 2};
+        const int dec_cin[4]     = {1536, 768, 384, 192};
+        const int dec_cout[4]    = {768,  384, 192, 96};
+
+        // 1. quant.out_proj: [cf, 32] -> [cf, 1024]
+        run_conv1d(blas, "quant.out_proj", d_lat_in, d_buf_a, cf, 32, 1024, 1, 1, 1, 0);
+        // 2. dec.in_conv: [cf, 1024] -> [cf, 1536] (bias fused into dec.b0.s_up!)
+        run_conv1d(blas, "dec.in_conv", d_buf_a, d_buf_b, cf, 1024, 1536, 7, 1, 1, 3, false, true);
+
+        int cur_T = cf;
+        float* cur = d_buf_b;
+        float* nxt = d_buf_a;
+        // 3. 4 DecoderBlocks (after 4 swaps, cur == d_buf_b and nxt == d_buf_a!)
+        for (int bi = 0; bi < 4; ++bi) {
+            std::string bp = "dec.b" + std::to_string(bi);
+            if (bi == 0) {
+                run_bias_snake_multi<1>(blas.stream, "dec.in_conv.b", nullptr, nullptr, bp + ".s_up", cur, d_res_a, cur_T, dec_cin[bi]);
+            } else {
+                std::string pbp = "dec.b" + std::to_string(bi - 1);
+                std::string pb0 = pbp + ".r0.c1.b";
+                std::string pb1 = pbp + ".r1.c1.b";
+                std::string pb2 = pbp + ".r2.c1.b";
+                run_bias_snake_multi<3>(blas.stream, pb0, pb1.c_str(), pb2.c_str(), bp + ".s_up", cur, d_res_a, cur_T, dec_cin[bi]);
+            }
+            run_convtr1d(blas, bp + ".up", d_res_a, nxt, cur_T, dec_cin[bi], dec_cout[bi], dec_strides[bi]);
+            cur_T *= dec_strides[bi];
+            std::swap(cur, nxt);
+            run_resunit_triplet_fused(blas, bp, cur, nxt, cur_T, dec_cout[bi]);
+        }
+        // 4. Final output head: fuse dec.b3.{r0,r1,r2}.c1.b into dec.out_snake -> dec.out_conv(no bias) -> fused bias+Tanh in d_buf_a!
+        run_bias_snake_multi<3>(blas.stream, "dec.b3.r0.c1.b", "dec.b3.r1.c1.b", "dec.b3.r2.c1.b",
+                                "dec.out_snake", cur, d_res_a, cur_T, 96);
+        run_conv1d(blas, "dec.out_conv", d_res_a, nxt, cur_T, 96, 1, 7, 1, 1, 3, false, true);
+        dac_bias_tanh_kernel<<<(cur_T + 255) / 256, 256, 0, blas.stream>>>(
+            nxt, store->req("dec.out_conv.b").f32(), (size_t)cur_T);
+        HIP_CHECK(hipGetLastError());
+    }
+
+    // Execute decode core via persistent HIP Graph for reusable fixed chunk sizes (28f, 56f, 46f), eager otherwise
+    void run_decode_core_graphed(IrdBlasCtx& blas, int cf) {
+        const bool is_reusable =
+            (cf == FIRST_CHUNK_LAT + PAD_LAT) ||
+            (cf == CHUNK_LAT + 2 * PAD_LAT) ||
+            (cf == CHUNK_LAT + PAD_LAT);
+        if (!is_reusable || !store) {
+            run_decode_core(blas, cf);
+            return;
+        }
+        const void* cur_arena = store->d_arena;
+        int match_idx = -1;
+        int free_idx  = -1;
+        for (int i = 0; i < MAX_DEC_GRAPHS; ++i) {
+            auto& e = dec_graphs[i];
+            if (e.cf == cf &&
+                e.d_buf_a == d_buf_a && e.d_buf_b == d_buf_b && e.d_res_a == d_res_a &&
+                e.d_col == d_col && e.d_lat_in == d_lat_in && e.store_arena == cur_arena) {
+                match_idx = i;
+                break;
+            }
+            if (e.cf == 0 && free_idx < 0) free_idx = i;
+        }
+        if (match_idx >= 0 && dec_graphs[match_idx].exec != nullptr) {
+            HIP_CHECK(hipGraphLaunch(dec_graphs[match_idx].exec, blas.stream));
+            return;
+        }
+        int slot = (match_idx >= 0) ? match_idx : ((free_idx >= 0) ? free_idx : 0);
+        auto& ent = dec_graphs[slot];
+        if (match_idx < 0) {
+            if (ent.exec) {
+                (void)hipStreamSynchronize(blas.stream);
+                (void)hipGraphExecDestroy(ent.exec);
+            }
+            ent = DecodeGraphEntry{};
+            ent.cf = cf;
+            ent.d_buf_a = d_buf_a; ent.d_buf_b = d_buf_b; ent.d_res_a = d_res_a;
+            ent.d_col = d_col; ent.d_lat_in = d_lat_in; ent.store_arena = cur_arena;
+        }
+        if (ent.fail_cnt >= 2) {
+            run_decode_core(blas, cf);
+            return;
+        }
+
+        hipGraph_t g = nullptr;
+        hipGraphExec_t ge = nullptr;
+        bool captured_ok = false;
+        if (hipStreamBeginCapture(blas.stream, hipStreamCaptureModeThreadLocal) == hipSuccess) {
+            struct CapAbort {
+                hipStream_t st;
+                bool active = true;
+                ~CapAbort() {
+                    if (active) {
+                        hipGraph_t d = nullptr;
+                        (void)hipStreamEndCapture(st, &d);
+                        if (d) (void)hipGraphDestroy(d);
+                    }
+                }
+            } cg{blas.stream, true};
+            try {
+                run_decode_core(blas, cf);
+                hipError_t end_err = hipStreamEndCapture(blas.stream, &g);
+                cg.active = false;
+                if (end_err == hipSuccess && g != nullptr) {
+                    if (hipGraphInstantiate(&ge, g, nullptr, nullptr, 0) == hipSuccess && ge != nullptr) {
+                        ent.exec = ge;
+                        captured_ok = true;
+                    }
+                    (void)hipGraphDestroy(g);
+                    g = nullptr;
+                } else if (g) {
+                    (void)hipGraphDestroy(g);
+                    g = nullptr;
+                }
+            } catch (const std::runtime_error&) {
+                // Lazy rocBLAS Tensile code object load during capture -> fall back to eager (warms rocBLAS for next call!)
+            }
+        }
+        if (captured_ok) {
+            HIP_CHECK(hipGraphLaunch(ent.exec, blas.stream));
+        } else {
+            ent.fail_cnt++;
+            run_decode_core(blas, cf);
+        }
     }
 
     // Streaming overlap-discard decode: emits bit-exact 48 kHz mono float32 chunks via callback.
-    // First chunk uses first_chunk_lat (default 18 frames = 0.72s, 69.1 KB PCM16 -> instant flush, ~18 ms GPU);
-    // subsequent chunks use CHUNK_LAT (72 frames = 2.88s). Reuses ext_ws when provided (0 extra VRAM!).
+    // First chunk uses first_chunk_lat (default 18 frames = 0.72s, 69.1 KB PCM16 -> instant flush);
+    // subsequent chunks use CHUNK_LAT (36 frames = 1.44s). Reuses ext_ws with fixed canonical 56f layout
+    // when available so persistent 28f & 56f chunk HIP Graphs stay hot across all utterance lengths!
     template <typename ChunkFn>
     void decode_latent_streaming(
             IrdBlasCtx& blas,
@@ -442,7 +666,11 @@ struct DacvaeRunner {
             size_t ext_ws_floats = 0) {
         if (T_lat <= 0) return;
         const int first_step = std::max(1, std::min(CHUNK_LAT, first_chunk_lat));
-        const int max_chunk_f = std::min(T_lat, CHUNK_LAT + 2 * PAD_LAT);
+        const int canon_chunk_f = CHUNK_LAT + 2 * PAD_LAT; // 56f canonical layout fits inside 152 MiB BASE_WS_FLOATS!
+        const size_t canon_need = decode_ws_floats(canon_chunk_f);
+        const int max_chunk_f = (ext_ws != nullptr && ext_ws_floats >= canon_need)
+            ? canon_chunk_f
+            : std::min(T_lat, canon_chunk_f);
         size_t max_act = std::max<size_t>((size_t)max_chunk_f * HOP_LENGTH * 96, (size_t)max_chunk_f * 12 * 768);
         size_t max_col = COL_STRIP_FLOATS;
         size_t need_lat = (size_t)max_chunk_f * 32;
@@ -453,17 +681,13 @@ struct DacvaeRunner {
         } else {
             ensure_scratch(max_act, max_col);
             if (need_lat > lat_cap || d_lat_in == nullptr) {
+                clear_decode_graphs();
                 if (d_lat_in && owned_scratch) (void)hipFree(d_lat_in);
                 lat_cap = std::max(need_lat, (size_t)(CHUNK_LAT + 2 * PAD_LAT) * 32);
                 HIP_CHECK(hipMalloc(&d_lat_in, lat_cap * sizeof(float)));
                 owned_scratch = true;
             }
         }
-
-        const int dec_strides[4] = {12, 10, 8, 2};
-        const int dec_cin[4]     = {1536, 768, 384, 192};
-        const int dec_cout[4]    = {768,  384, 192, 96};
-        const int dils[3]        = {1, 3, 9};
 
         struct ChunkPlan { int f0, f1, c0, c1; size_t skip_s, valid_s; };
         std::vector<ChunkPlan> plan;
@@ -481,31 +705,9 @@ struct DacvaeRunner {
             int cf = cp.c1 - cp.c0;
             HIP_CHECK(hipMemcpyAsync(d_lat_in, h_lat + (size_t)cp.c0 * 32,
                                      (size_t)cf * 32 * sizeof(float), hipMemcpyHostToDevice, blas.stream));
-            // 1. quant.out_proj: [cf, 32] -> [cf, 1024]
-            run_conv1d(blas, "quant.out_proj", d_lat_in, d_buf_a, cf, 32, 1024, 1, 1, 1, 0);
-            // 2. dec.in_conv: [cf, 1024] -> [cf, 1536]
-            run_conv1d(blas, "dec.in_conv", d_buf_a, d_buf_b, cf, 1024, 1536, 7, 1, 1, 3);
-
-            int cur_T = cf;
-            float* cur = d_buf_b;
-            float* nxt = d_buf_a;
-            // 3. 4 DecoderBlocks
-            for (int bi = 0; bi < 4; ++bi) {
-                std::string bp = "dec.b" + std::to_string(bi);
-                run_snake(blas.stream, bp + ".s_up", cur, d_res_a, cur_T, dec_cin[bi]);
-                run_convtr1d(blas, bp + ".up", d_res_a, nxt, cur_T, dec_cin[bi], dec_cout[bi], dec_strides[bi]);
-                cur_T *= dec_strides[bi];
-                std::swap(cur, nxt);
-                for (int ri = 0; ri < 3; ++ri) {
-                    run_resunit(blas, bp + ".r" + std::to_string(ri), cur, nxt, cur_T, dec_cout[bi], dils[ri]);
-                }
-            }
-            // 4. Final output head: Snake1d(96) -> Conv1d(96->1, k=7, pad=3) -> Tanh()
-            run_snake(blas.stream, "dec.out_snake", cur, d_res_a, cur_T, 96);
-            run_conv1d(blas, "dec.out_conv", d_res_a, nxt, cur_T, 96, 1, 7, 1, 1, 3);
-            dac_tanh_kernel<<<(cur_T + 255) / 256, 256, 0, blas.stream>>>(nxt, (size_t)cur_T);
-
-            HIP_CHECK(hipMemcpyAsync(h_dst, nxt + cp.skip_s,
+            run_decode_core_graphed(blas, cf);
+            // run_decode_core always places final mono waveform in d_buf_a!
+            HIP_CHECK(hipMemcpyAsync(h_dst, d_buf_a + cp.skip_s,
                                      cp.valid_s * sizeof(float), hipMemcpyDeviceToHost, blas.stream));
             if (done_ev) HIP_CHECK(hipEventRecord(done_ev, blas.stream));
         };
@@ -611,10 +813,14 @@ struct DacvaeRunner {
         float* d_wav = wav_guard.ptr;
 
         std::vector<float> lat_out((size_t)out_T_lat * 32);
+        struct EncDrainGuard {
+            hipStream_t st;
+            bool active = true;
+            ~EncDrainGuard() { if (active) (void)hipStreamSynchronize(st); }
+        } enc_drain{blas.stream, true};
         const int enc_strides[4] = {2, 8, 10, 12};
         const int enc_cin[4]     = {64, 128, 256, 512};
         const int enc_cout[4]    = {128, 256, 512, 1024};
-        const int dils[3]        = {1, 3, 9};
 
         for (int f0 = 0; f0 < out_T_lat; f0 += ENC_CHUNK_LAT) {
             int f1 = std::min(out_T_lat, f0 + ENC_CHUNK_LAT);
@@ -632,13 +838,14 @@ struct DacvaeRunner {
             float* cur = d_buf_a;
             float* nxt = d_buf_b;
 
-            // 2. 4 EncoderBlocks
+            // 2. 4 EncoderBlocks (with fused .c1 bias into s_down!)
             for (int bi = 0; bi < 4; ++bi) {
                 std::string bp = "enc.b" + std::to_string(bi);
-                for (int ri = 0; ri < 3; ++ri) {
-                    run_resunit(blas, bp + ".r" + std::to_string(ri), cur, nxt, cur_T, enc_cin[bi], dils[ri]);
-                }
-                run_snake(blas.stream, bp + ".s_down", cur, d_res_a, cur_T, enc_cin[bi]);
+                run_resunit_triplet_fused(blas, bp, cur, nxt, cur_T, enc_cin[bi]);
+                std::string pb0 = bp + ".r0.c1.b";
+                std::string pb1 = bp + ".r1.c1.b";
+                std::string pb2 = bp + ".r2.c1.b";
+                run_bias_snake_multi<3>(blas.stream, pb0, pb1.c_str(), pb2.c_str(), bp + ".s_down", cur, d_res_a, cur_T, enc_cin[bi]);
                 int s = enc_strides[bi];
                 run_conv1d(blas, bp + ".down", d_res_a, nxt, cur_T, enc_cin[bi], enc_cout[bi], 2 * s, s, 1, s / 2);
                 cur_T /= s;
@@ -658,6 +865,7 @@ struct DacvaeRunner {
                                      hipMemcpyDeviceToHost, blas.stream));
             HIP_CHECK(hipStreamSynchronize(blas.stream));
         }
+        enc_drain.active = false;
 
         return lat_out;
     }

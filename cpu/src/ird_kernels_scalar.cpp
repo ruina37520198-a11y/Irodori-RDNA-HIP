@@ -6,6 +6,11 @@
 #include "ird_cpu_ops.hpp"
 
 namespace ird_cpu {
+
+[[noreturn]] void throw_bad_alloc_scalar() {
+    throw std::bad_alloc();
+}
+
 namespace {
 
 static void pack_a_bf16_block8_scalar(
@@ -474,27 +479,37 @@ static void geglu_erf_rows_scalar(ThreadPool& pool, const float* __restrict__ wi
 static void sdpa_f32_scalar(
         ThreadPool& pool,
         const float* __restrict__ Q, const float* __restrict__ K, const float* __restrict__ V,
+        float* __restrict__ Kt_buf, bool k_is_prepacked,
         float* __restrict__ Out, int Sq, int Sk, int H_q, int H_kv, int HD, int window_half) {
     const float scale = 1.0f / std::sqrt((float)HD);
     const int gqa_rep = H_q / H_kv;
     const int D_out   = H_q * HD;
+    const int n_kb    = (Sk + 15) / 16;
     pool.parallel_for(H_q, [&](int, int h0, int h1) {
         std::vector<float> scores((size_t)Sk);
         for (int h = h0; h < h1; ++h) {
             int hk = h / gqa_rep;
-            const float* Qh = Q + (size_t)h * Sq * HD;
-            const float* Kh = K + (size_t)hk * Sk * HD;
-            const float* Vh = V + (size_t)hk * Sk * HD;
+            const float* Qh  = Q + (size_t)h * Sq * HD;
+            const float* Kh  = K ? (K + (size_t)hk * Sk * HD) : nullptr;
+            const float* Kth = k_is_prepacked ? (Kt_buf + (size_t)hk * n_kb * HD * 16) : nullptr;
+            const float* Vh  = V + (size_t)hk * Sk * HD;
             for (int i = 0; i < Sq; ++i) {
                 int jb = (window_half > 0) ? std::max(0, i - window_half) : 0;
                 int je = (window_half > 0) ? std::min(Sk, i + window_half + 1) : Sk;
                 const float* qi = Qh + (size_t)i * HD;
                 float mx = -1e30f;
                 for (int j = jb; j < je; ++j) {
-                    const float* kj = Kh + (size_t)j * HD;
-                    float dot = 0.0f;
-                    for (int d = 0; d < HD; ++d) dot += qi[d] * kj[d];
-                    float s = dot * scale;
+                    float s = 0.0f;
+                    if (k_is_prepacked) {
+                        int kb = j / 16, jj = j % 16;
+                        const float* blk = Kth + (size_t)kb * HD * 16;
+                        for (int d = 0; d < HD; ++d) s += qi[d] * blk[d * 16 + jj];
+                    } else {
+                        const float* kj = Kh + (size_t)j * HD;
+                        float dot = 0.0f;
+                        for (int d = 0; d < HD; ++d) dot += qi[d] * kj[d];
+                        s = dot * scale;
+                    }
                     scores[(size_t)j] = s;
                     if (s > mx) mx = s;
                 }
@@ -507,6 +522,57 @@ static void sdpa_f32_scalar(
                     float w = scores[(size_t)j] * inv;
                     const float* vj = Vh + (size_t)j * HD;
                     for (int d = 0; d < HD; ++d) dst[d] += w * vj[d];
+                }
+            }
+        }
+    });
+}
+
+static void mb_qkv_rope_packk_scalar(
+        ThreadPool& pool,
+        const float* __restrict__ qkv,
+        const float* __restrict__ cos_tab,
+        const float* __restrict__ sin_tab,
+        float* __restrict__ Q,
+        float* __restrict__ Kt_f32,
+        float* __restrict__ V,
+        int S, int HEADS) {
+    constexpr int HD = 64;
+    const int H_DIM = HEADS * HD;
+    const int n_kb  = (S + 15) / 16;
+    pool.parallel_for(HEADS, [&](int, int h0, int h1) {
+        float k_tmp[64];
+        for (int h = h0; h < h1; ++h) {
+            float* Qh  = Q      + (size_t)h * S * HD;
+            float* Kth = Kt_f32 + (size_t)h * n_kb * HD * 16;
+            float* Vh  = V      + (size_t)h * S * HD;
+            for (int kb = 0; kb < n_kb; ++kb) {
+                const int s0 = kb * 16, jn = std::min(16, S - s0);
+                float* kdst = Kth + (size_t)kb * HD * 16;
+                for (int j = 0; j < jn; ++j) {
+                    const int s = s0 + j;
+                    const float* row = qkv + (size_t)s * (3 * H_DIM);
+                    const float* rq  = row + 0 * H_DIM + h * HD;
+                    const float* rk  = row + 1 * H_DIM + h * HD;
+                    const float* rv  = row + 2 * H_DIM + h * HD;
+                    const float* cs  = cos_tab + (size_t)s * 32;
+                    const float* sn  = sin_tab + (size_t)s * 32;
+                    float* dq = Qh + (size_t)s * HD;
+                    float* dv = Vh + (size_t)s * HD;
+                    for (int d = 0; d < 32; ++d) {
+                        float q0 = rq[d], q1 = rq[d + 32];
+                        dq[d]      = q0 * cs[d] - q1 * sn[d];
+                        dq[d + 32] = q1 * cs[d] + q0 * sn[d];
+                        float k0 = rk[d], k1 = rk[d + 32];
+                        k_tmp[d]      = (k0 * cs[d] - k1 * sn[d]) * 0.125f;
+                        k_tmp[d + 32] = (k1 * cs[d] + k0 * sn[d]) * 0.125f;
+                    }
+                    std::memcpy(dv, rv, HD * sizeof(float));
+                    for (int d = 0; d < HD; ++d) kdst[d * 16 + j] = k_tmp[d];
+                }
+                if (jn < 16) {
+                    for (int d = 0; d < HD; ++d)
+                        for (int j = jn; j < 16; ++j) kdst[d * 16 + j] = 0.0f;
                 }
             }
         }
@@ -689,14 +755,143 @@ static void dit_fused_res_out_norm_scalar(
     });
 }
 
+template <bool HasRes>
+static void dit_adaln_pack_bf16_impl_scalar(
+        ThreadPool& pool, float* x, const float* sub, const float* gate,
+        const float* shift, const float* scale, uint32_t* dst_ap, int S, int DIM) {
+    const int M_blocks = (S + 7) / 8;
+    const int K_pairs  = (DIM + 1) >> 1;
+    pool.parallel_for(M_blocks, [&](int, int b0, int b1) {
+        for (int mb = b0; mb < b1; ++mb) {
+            const int m0 = mb * 8, mr = std::min(8, S - m0);
+            float inv[8] = {};
+            for (int r = 0; r < mr; ++r) {
+                float* xr = x + (size_t)(m0 + r) * DIM;
+                float ss = 0.0f;
+                if constexpr (HasRes) {
+                    const float* sr = sub + (size_t)(m0 + r) * DIM;
+                    for (int d = 0; d < DIM; ++d) { float v = xr[d] + gate[d] * sr[d]; xr[d] = v; ss += v * v; }
+                } else {
+                    for (int d = 0; d < DIM; ++d) ss += xr[d] * xr[d];
+                }
+                inv[r] = 1.0f / std::sqrt(ss / (float)DIM + 1e-5f);
+            }
+            uint32_t* panel = dst_ap + (size_t)mb * K_pairs * 8;
+            for (int kp = 0; kp < K_pairs; ++kp) {
+                int k = kp * 2;
+                uint32_t* out = panel + (size_t)kp * 8;
+                float sc0 = (k < DIM)     ? (1.0f + scale[k])     : 0.0f;
+                float sh0 = (k < DIM)     ? shift[k]              : 0.0f;
+                float sc1 = (k + 1 < DIM) ? (1.0f + scale[k + 1]) : 0.0f;
+                float sh1 = (k + 1 < DIM) ? shift[k + 1]          : 0.0f;
+                for (int r = 0; r < mr; ++r) {
+                    const float* xr = x + (size_t)(m0 + r) * DIM;
+                    uint16_t b0v = (k < DIM)     ? f32_to_bf16_rne((xr[k]     * inv[r]) * sc0 + sh0) : 0;
+                    uint16_t b1v = (k + 1 < DIM) ? f32_to_bf16_rne((xr[k + 1] * inv[r]) * sc1 + sh1) : 0;
+                    out[r] = (uint32_t)b0v | ((uint32_t)b1v << 16);
+                }
+                for (int r = mr; r < 8; ++r) out[r] = 0;
+            }
+        }
+    });
+}
+
+template <bool HasRes>
+static void dit_adaln_pack_g80_impl_scalar(
+        ThreadPool& pool, float* x, const float* sub, const float* gate,
+        const float* shift, const float* scale, uint32_t* dst_ap, float* dst_scale_g,
+        int S, int DIM, int n_groups) {
+    const int M_blocks = (S + 7) / 8;
+    const int K_quads  = n_groups * 20;
+    pool.parallel_for(M_blocks, [&](int, int b0, int b1) {
+        float htmp[80];
+        for (int mb = b0; mb < b1; ++mb) {
+            const int m0 = mb * 8, mr = std::min(8, S - m0);
+            float inv[8] = {};
+            for (int r = 0; r < mr; ++r) {
+                float* xr = x + (size_t)(m0 + r) * DIM;
+                float ss = 0.0f;
+                if constexpr (HasRes) {
+                    const float* sr = sub + (size_t)(m0 + r) * DIM;
+                    for (int d = 0; d < DIM; ++d) { float v = xr[d] + gate[d] * sr[d]; xr[d] = v; ss += v * v; }
+                } else {
+                    for (int d = 0; d < DIM; ++d) ss += xr[d] * xr[d];
+                }
+                inv[r] = 1.0f / std::sqrt(ss / (float)DIM + 1e-5f);
+            }
+            uint32_t* panel = dst_ap + (size_t)mb * K_quads * 8;
+            for (int g = 0; g < n_groups; ++g) {
+                const int k_beg = g * 80;
+                const int k_len = std::min(80, DIM - k_beg);
+                for (int r = 0; r < mr; ++r) {
+                    const float* xr = x + (size_t)(m0 + r) * DIM + k_beg;
+                    float amax = 0.0f;
+                    for (int k = 0; k < k_len; ++k) {
+                        float v = (xr[k] * inv[r]) * (1.0f + scale[k_beg + k]) + shift[k_beg + k];
+                        htmp[k] = v;
+                        amax = std::max(amax, std::abs(v));
+                    }
+                    float sc = std::max(amax, 1e-8f) * (1.0f / 127.0f);
+                    dst_scale_g[(size_t)(m0 + r) * n_groups + g] = sc;
+                    float isc = 1.0f / sc;
+                    for (int qg = 0; qg < 20; ++qg) {
+                        uint32_t pack = 0;
+                        for (int b = 0; b < 4; ++b) {
+                            int k = qg * 4 + b;
+                            uint8_t u = 128;
+                            if (k < k_len) {
+                                int q = (int)std::lrintf(std::max(-127.0f, std::min(127.0f, htmp[k] * isc)));
+                                u = (uint8_t)(q + 128);
+                            }
+                            pack |= ((uint32_t)u << (b * 8));
+                        }
+                        panel[(size_t)(g * 20 + qg) * 8 + r] = pack;
+                    }
+                }
+                for (int r = mr; r < 8; ++r) {
+                    dst_scale_g[(size_t)(m0 + r) * n_groups + g] = 0.0f;
+                    for (int qg = 0; qg < 20; ++qg) panel[(size_t)(g * 20 + qg) * 8 + r] = 0x80808080u;
+                }
+            }
+        }
+    });
+}
+
+static void dit_adaln_pack_bf16_scalar(
+        ThreadPool& pool, const float* x, const float* shift, const float* scale,
+        uint32_t* dst_ap, int S, int DIM) {
+    dit_adaln_pack_bf16_impl_scalar<false>(pool, const_cast<float*>(x), nullptr, nullptr, shift, scale, dst_ap, S, DIM);
+}
+
+static void dit_adaln_pack_g80_scalar(
+        ThreadPool& pool, const float* x, const float* shift, const float* scale,
+        uint32_t* dst_ap, float* dst_scale_g, int S, int DIM, int n_groups) {
+    dit_adaln_pack_g80_impl_scalar<false>(pool, const_cast<float*>(x), nullptr, nullptr, shift, scale, dst_ap, dst_scale_g, S, DIM, n_groups);
+}
+
+static void dit_res_adaln_pack_bf16_scalar(
+        ThreadPool& pool, float* x, const float* sub, const float* gate,
+        const float* shift, const float* scale, uint32_t* dst_ap, int S, int DIM) {
+    dit_adaln_pack_bf16_impl_scalar<true>(pool, x, sub, gate, shift, scale, dst_ap, S, DIM);
+}
+
+static void dit_res_adaln_pack_g80_scalar(
+        ThreadPool& pool, float* x, const float* sub, const float* gate,
+        const float* shift, const float* scale, uint32_t* dst_ap, float* dst_scale_g,
+        int S, int DIM, int n_groups) {
+    dit_adaln_pack_g80_impl_scalar<true>(pool, x, sub, gate, shift, scale, dst_ap, dst_scale_g, S, DIM, n_groups);
+}
+
 static void lfm_add_post_norm_scalar(
         ThreadPool& pool, const float* src, const float* nw, float* dst, int T, int DIM) {
     pool.parallel_for(T, [&](int, int t0, int t1) {
-        std::vector<float> tmp((size_t)DIM);
         for (int t = t0; t < t1; ++t) {
-            rmsnorm_row_scalar(src + (size_t)t * DIM, nw, tmp.data(), DIM, 1e-5f);
-            float* xr = dst + (size_t)t * DIM;
-            for (int d = 0; d < DIM; ++d) xr[d] += tmp[(size_t)d];
+            const float* sr = src + (size_t)t * DIM;
+            float*       xr = dst + (size_t)t * DIM;
+            float s = 0.0f;
+            for (int d = 0; d < DIM; ++d) s += sr[d] * sr[d];
+            float inv = 1.0f / std::sqrt(s / (float)DIM + 1e-5f);
+            for (int d = 0; d < DIM; ++d) xr[d] += sr[d] * inv * nw[d];
         }
     });
 }
@@ -773,11 +968,16 @@ const KernelTable* get_kernels_scalar() {
         swiglu_fused_rows_scalar,
         geglu_erf_rows_scalar,
         sdpa_f32_scalar,
+        mb_qkv_rope_packk_scalar,
         dit_qkv_rope_packk_scalar,
         sdpa_dit_zerocopy_gated_scalar,
         dit_apply_adaln_scalar,
         dit_fused_res_next_adaln_scalar,
         dit_fused_res_out_norm_scalar,
+        dit_adaln_pack_bf16_scalar,
+        dit_adaln_pack_g80_scalar,
+        dit_res_adaln_pack_bf16_scalar,
+        dit_res_adaln_pack_g80_scalar,
         lfm_add_post_norm_scalar,
         lfm_shortconv_dw7_scalar,
         lfm_ola_accum_scalar,

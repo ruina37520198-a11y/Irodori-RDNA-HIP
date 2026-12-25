@@ -15,6 +15,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -28,6 +29,11 @@
     #define WIN32_LEAN_AND_MEAN
   #endif
   #include <windows.h>
+#else
+  #include <fcntl.h>
+  #include <sys/mman.h>
+  #include <sys/stat.h>
+  #include <unistd.h>
 #endif
 
 namespace ird_cpu {
@@ -35,6 +41,22 @@ namespace ird_cpu {
 // ============================================================================
 // UTF-8 Safe Cross-Platform Path & File Helpers (Fixes Chinese/Japanese paths on Windows!)
 // ============================================================================
+#ifdef _WIN32
+inline std::string wide_to_utf8(const wchar_t* ws) {
+    if (!ws || ws[0] == L'\0') return {};
+    int ulen = WideCharToMultiByte(CP_UTF8, 0, ws, -1, nullptr, 0, nullptr, nullptr);
+    if (ulen <= 1) return {};
+    std::string s((size_t)ulen, '\0');
+    int written = WideCharToMultiByte(CP_UTF8, 0, ws, -1, s.data(), ulen, nullptr, nullptr);
+    if (written <= 0) {
+        throw std::runtime_error("WideCharToMultiByte UTF-8 conversion failed");
+    }
+    s.resize((size_t)written);
+    if (!s.empty() && s.back() == '\0') s.pop_back();
+    return s;
+}
+#endif
+
 inline std::filesystem::path utf8_to_fs_path(const std::string& utf8) {
 #ifdef _WIN32
     if (utf8.empty()) return {};
@@ -66,6 +88,19 @@ enum TensorDtype : uint32_t {
     DTYPE_I8_RAW      = 4,
     DTYPE_F32_PACK    = 5,
     DTYPE_I8_G80_PACK = 6,
+};
+
+enum TensorDtypeMask : uint32_t {
+    DMASK_F32         = 1u << DTYPE_F32,
+    DMASK_BF16_RAW    = 1u << DTYPE_BF16_RAW,
+    DMASK_BF16_PACK   = 1u << DTYPE_BF16_PACK,
+    DMASK_I8_PACK     = 1u << DTYPE_I8_PACK,
+    DMASK_I8_RAW      = 1u << DTYPE_I8_RAW,
+    DMASK_F32_PACK    = 1u << DTYPE_F32_PACK,
+    DMASK_I8_G80_PACK = 1u << DTYPE_I8_G80_PACK,
+    DMASK_LINEAR_ANY  = DMASK_F32 | DMASK_F32_PACK | DMASK_BF16_PACK | DMASK_I8_PACK | DMASK_I8_G80_PACK,
+    DMASK_LINEAR_F32  = DMASK_F32 | DMASK_F32_PACK,
+    DMASK_EMB_ANY     = DMASK_F32 | DMASK_BF16_RAW,
 };
 
 struct CpuTensor {
@@ -129,6 +164,9 @@ public:
         close();
 #ifdef _WIN32
         int wlen = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), (int)path.size(), nullptr, 0);
+        if (wlen <= 0) {
+            throw std::runtime_error("Invalid UTF-8 file path");
+        }
         std::wstring wp((size_t)wlen, L'\0');
         MultiByteToWideChar(CP_UTF8, 0, path.c_str(), (int)path.size(), wp.data(), wlen);
 
@@ -136,6 +174,10 @@ public:
                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
         if (h_file_ == INVALID_HANDLE_VALUE) {
             throw std::runtime_error("Cannot open file: " + path);
+        }
+        if (GetFileType(h_file_) != FILE_TYPE_DISK) {
+            close();
+            throw std::runtime_error("Non-regular file not supported for mmap: " + path);
         }
         LARGE_INTEGER fsz{};
         if (!GetFileSizeEx(h_file_, &fsz) || fsz.QuadPart <= 0) {
@@ -154,13 +196,27 @@ public:
             throw std::runtime_error("MapViewOfFile failed: " + path);
         }
 #else
-        std::ifstream ifs(path, std::ios::binary | std::ios::ate);
-        if (!ifs) throw std::runtime_error("Cannot open file: " + path);
-        size_ = (uint64_t)ifs.tellg();
-        ifs.seekg(0);
-        buf_.resize(size_);
-        ifs.read(reinterpret_cast<char*>(buf_.data()), (std::streamsize)size_);
-        view_ = buf_.data();
+        int fd = ::open(path.c_str(), O_RDONLY);
+        if (fd < 0) {
+            throw std::runtime_error("Cannot open file: " + path);
+        }
+        struct stat st{};
+        if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+            ::close(fd);
+            throw std::runtime_error("Empty, non-regular, or invalid file size: " + path);
+        }
+        if ((uint64_t)st.st_size > (uint64_t)std::numeric_limits<size_t>::max()) {
+            ::close(fd);
+            throw std::runtime_error("File too large to mmap: " + path);
+        }
+        size_t fsz = (size_t)st.st_size;
+        void* p = ::mmap(nullptr, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
+        ::close(fd);
+        if (p == MAP_FAILED) {
+            throw std::runtime_error("mmap failed: " + path);
+        }
+        view_ = static_cast<const uint8_t*>(p);
+        size_ = (uint64_t)fsz;
 #endif
     }
 
@@ -170,8 +226,10 @@ public:
         if (h_map_) { CloseHandle(h_map_); h_map_ = nullptr; }
         if (h_file_ != INVALID_HANDLE_VALUE) { CloseHandle(h_file_); h_file_ = INVALID_HANDLE_VALUE; }
 #else
-        buf_.clear();
-        view_ = nullptr;
+        if (view_) {
+            ::munmap(const_cast<uint8_t*>(view_), (size_t)size_);
+            view_ = nullptr;
+        }
 #endif
         size_ = 0;
     }
@@ -183,8 +241,6 @@ private:
 #ifdef _WIN32
     HANDLE h_file_ = INVALID_HANDLE_VALUE;
     HANDLE h_map_  = nullptr;
-#else
-    std::vector<uint8_t> buf_;
 #endif
     const uint8_t* view_ = nullptr;
     uint64_t size_ = 0;
@@ -235,6 +291,127 @@ static_assert(sizeof(IcpuDirEntry) == 136, "IcpuDirEntry size mismatch");
 static_assert(sizeof(IlfmHeader)   == 32,  "IlfmHeader size mismatch");
 static_assert(sizeof(IlfmDirEntry) == 104, "IlfmDirEntry size mismatch");
 
+static inline bool range_fits_u64(uint64_t off, uint64_t len, uint64_t total) {
+    return off <= total && len <= total - off;
+}
+
+static inline bool mul_u64_checked(uint64_t a, uint64_t b, uint64_t& out) {
+    if (b != 0 && a > (std::numeric_limits<uint64_t>::max)() / b) return false;
+    out = a * b;
+    return true;
+}
+
+static inline bool add_u64_checked(uint64_t a, uint64_t b, uint64_t& out) {
+    if (b > (std::numeric_limits<uint64_t>::max)() - a) return false;
+    out = a + b;
+    return true;
+}
+
+static inline bool align64_u64_checked(uint64_t x, uint64_t& out) {
+    if (x > (std::numeric_limits<uint64_t>::max)() - 63u) return false;
+    out = (x + 63u) & ~uint64_t(63u);
+    return true;
+}
+
+static inline bool expected_tensor_min_bytes(
+        uint32_t dtype_raw, uint32_t ndim, const uint32_t dims[4], uint64_t& min_bytes) {
+    if (ndim == 0 || ndim > 4 || dtype_raw > (uint32_t)DTYPE_I8_G80_PACK) return false;
+    for (uint32_t d = 0; d < ndim; ++d) {
+        if (dims[d] == 0 || dims[d] > (uint32_t)(std::numeric_limits<int>::max)()) return false;
+    }
+    for (uint32_t d = ndim; d < 4; ++d) {
+        if (dims[d] != 0) return false;
+    }
+    const TensorDtype dt = static_cast<TensorDtype>(dtype_raw);
+    if (dt == DTYPE_F32 || dt == DTYPE_BF16_RAW || dt == DTYPE_I8_RAW) {
+        uint64_t esz = (dt == DTYPE_F32) ? 4u : (dt == DTYPE_BF16_RAW ? 2u : 1u);
+        uint64_t nelem = 1u;
+        for (uint32_t d = 0; d < ndim; ++d) {
+            if (!mul_u64_checked(nelem, (uint64_t)dims[d], nelem)) return false;
+        }
+        return mul_u64_checked(nelem, esz, min_bytes);
+    }
+    if (ndim != 2) return false;
+    uint64_t N = (uint64_t)dims[0];
+    uint64_t K = (uint64_t)dims[1];
+    uint64_t N_pad = (N + 15u) & ~uint64_t(15u);
+    if (N_pad > (uint64_t)(std::numeric_limits<int>::max)()) return false;
+
+    if (dt == DTYPE_BF16_PACK) {
+        uint64_t K_pad = (K + 1u) & ~uint64_t(1u);
+        uint64_t nk = 0;
+        return mul_u64_checked(N_pad, K_pad, nk) && mul_u64_checked(nk, 2u, min_bytes);
+    }
+    if (dt == DTYPE_F32_PACK) {
+        uint64_t nk = 0;
+        return mul_u64_checked(N_pad, K, nk) && mul_u64_checked(nk, 4u, min_bytes);
+    }
+    if (dt == DTYPE_I8_PACK) {
+        uint64_t K_pad = (K + 3u) & ~uint64_t(3u);
+        uint64_t nk = 0, data_sz = 0, sc_raw = 0, sc_sz = 0, rs_sz = 0, off2 = 0;
+        if (!mul_u64_checked(N_pad, K_pad, nk)) return false;
+        if (!align64_u64_checked(nk, data_sz)) return false;
+        if (!mul_u64_checked(N_pad, sizeof(float), sc_raw)) return false;
+        if (!add_u64_checked(data_sz, sc_raw, off2)) return false;
+        if (!align64_u64_checked(off2, sc_sz)) return false;
+        if (!mul_u64_checked(N_pad, sizeof(int32_t), rs_sz)) return false;
+        return add_u64_checked(sc_sz, rs_sz, min_bytes);
+    }
+    if (dt == DTYPE_I8_G80_PACK) {
+        uint64_t ng = (K + 79u) / 80u;
+        uint64_t K_pad = 0, nk = 0, data_sz = 0, n_sc = 0, sc_raw = 0, off2 = 0, sc_sz = 0, rs_sz = 0;
+        if (!mul_u64_checked(ng, 80u, K_pad)) return false;
+        if (!mul_u64_checked(N_pad, K_pad, nk)) return false;
+        if (!align64_u64_checked(nk, data_sz)) return false;
+        if (!mul_u64_checked(N_pad, ng, n_sc)) return false;
+        if (!mul_u64_checked(n_sc, sizeof(float), sc_raw)) return false;
+        if (!add_u64_checked(data_sz, sc_raw, off2)) return false;
+        if (!align64_u64_checked(off2, sc_sz)) return false;
+        if (!mul_u64_checked(n_sc, sizeof(int32_t), rs_sz)) return false;
+        return add_u64_checked(sc_sz, rs_sz, min_bytes);
+    }
+    return false;
+}
+
+static inline const CpuTensor& validate_tensor_dtype(const CpuTensor& t, uint32_t dmask) {
+    if (((1u << (uint32_t)t.dtype) & dmask) == 0u) {
+        throw std::runtime_error("Unexpected dtype for tensor: " + t.name);
+    }
+    return t;
+}
+
+static inline const CpuTensor& validate_tensor_1d(
+        const CpuTensor& t, uint32_t expected_len, uint32_t dmask = DMASK_F32) {
+    validate_tensor_dtype(t, dmask);
+    if (t.ndim != 1 || (expected_len > 0 && t.dims[0] != expected_len)) {
+        throw std::runtime_error("Unexpected 1D shape for tensor: " + t.name);
+    }
+    return t;
+}
+
+static inline const CpuTensor& validate_tensor_2d(
+        const CpuTensor& t, uint32_t expected_rows, uint32_t expected_cols,
+        uint32_t dmask = DMASK_LINEAR_ANY) {
+    validate_tensor_dtype(t, dmask);
+    if (t.ndim != 2 ||
+        (expected_rows > 0 && t.dims[0] != expected_rows) ||
+        (expected_cols > 0 && t.dims[1] != expected_cols)) {
+        throw std::runtime_error("Unexpected 2D shape for tensor: " + t.name);
+    }
+    return t;
+}
+
+static inline const CpuTensor& validate_tensor_head_norm(
+        const CpuTensor& t, uint32_t heads, uint32_t hd) {
+    validate_tensor_dtype(t, DMASK_F32);
+    const bool ok_2d = (t.ndim == 2 && t.dims[0] == heads && t.dims[1] == hd);
+    const bool ok_1d = (t.ndim == 1 && t.dims[0] == heads * hd);
+    if (!ok_2d && !ok_1d) {
+        throw std::runtime_error("Unexpected head-norm shape for tensor: " + t.name);
+    }
+    return t;
+}
+
 struct IcpuModelStore {
     MmapFile mmap;
     uint32_t quant_mode = 0;
@@ -249,14 +426,23 @@ struct IcpuModelStore {
         bracket_codes.clear();
         mmap.open(path);
         if (mmap.size() < sizeof(IcpuHeader)) throw std::runtime_error("Truncated .icpu header");
+        if ((reinterpret_cast<uintptr_t>(mmap.data()) & 63u) != 0) {
+            throw std::runtime_error("Unaligned mmap base pointer (must be 64-byte aligned)");
+        }
 
         const auto* hdr = reinterpret_cast<const IcpuHeader*>(mmap.data());
         if (std::memcmp(hdr->magic, "ICPU", 4) != 0 || hdr->version != 1) {
             throw std::runtime_error("Invalid .icpu magic or version: " + path);
         }
         quant_mode = hdr->quant_mode;
-        if (hdr->meta_offset + hdr->meta_len > mmap.size() ||
-            hdr->tok_offset  + hdr->tok_len  > mmap.size()) {
+        constexpr uint64_t MAX_META_OR_TOK = 64ull * 1024ull * 1024ull;
+        uint64_t dir_bytes = (uint64_t)hdr->n_tensors * (uint64_t)sizeof(IcpuDirEntry);
+        if (!range_fits_u64(sizeof(IcpuHeader), dir_bytes, mmap.size())) {
+            throw std::runtime_error("Truncated or corrupt .icpu directory table");
+        }
+        if (!range_fits_u64(hdr->meta_offset, hdr->meta_len, mmap.size()) ||
+            !range_fits_u64(hdr->tok_offset,  hdr->tok_len,  mmap.size()) ||
+            hdr->meta_len > MAX_META_OR_TOK || hdr->tok_len > MAX_META_OR_TOK) {
             throw std::runtime_error("Corrupt .icpu metadata/tokenizer bounds");
         }
         meta_json.assign(reinterpret_cast<const char*>(mmap.data() + hdr->meta_offset), (size_t)hdr->meta_len);
@@ -265,20 +451,36 @@ struct IcpuModelStore {
         const auto* dir = reinterpret_cast<const IcpuDirEntry*>(mmap.data() + sizeof(IcpuHeader));
         for (uint32_t i = 0; i < hdr->n_tensors; ++i) {
             const auto& e = dir[i];
-            if (e.offset + e.nbytes > mmap.size()) {
+            if (!range_fits_u64(e.offset, e.nbytes, mmap.size())) {
                 throw std::runtime_error("Corrupt .icpu tensor bounds");
+            }
+            if ((e.offset & 63u) != 0) {
+                throw std::runtime_error("Unaligned .icpu tensor offset (must be 64-byte aligned)");
+            }
+            uint64_t min_bytes = 0;
+            if (!expected_tensor_min_bytes(e.dtype, e.ndim, e.dims, min_bytes) || e.nbytes < min_bytes) {
+                throw std::runtime_error("Corrupt .icpu tensor shape/dtype/size");
             }
             CpuTensor t;
             t.name = std::string(e.name, strnlen(e.name, 96));
+            if (t.name.empty()) {
+                throw std::runtime_error("Empty .icpu tensor name");
+            }
             t.dtype = static_cast<TensorDtype>(e.dtype);
             t.ndim = e.ndim;
             for (int d = 0; d < 4; ++d) t.dims[d] = e.dims[d];
             t.data = mmap.data() + e.offset;
             t.nbytes = e.nbytes;
             if (t.name == "duration_predictor.bracket_codes") {
-                bracket_codes.assign(t.i8(), t.i8() + t.nbytes);
+                if (t.dtype != DTYPE_I8_RAW || t.ndim != 1 || t.nbytes > MAX_META_OR_TOK) {
+                    throw std::runtime_error("Corrupt bracket_codes tensor");
+                }
+                bracket_codes.assign(t.i8(), t.i8() + t.dims[0]);
             }
-            tensors.emplace(t.name, std::move(t));
+            auto ins = tensors.emplace(t.name, std::move(t));
+            if (!ins.second) {
+                throw std::runtime_error("Duplicate .icpu tensor name: " + ins.first->first);
+            }
         }
     }
 
@@ -286,6 +488,18 @@ struct IcpuModelStore {
         auto it = tensors.find(name);
         if (it == tensors.end()) throw std::runtime_error("Missing .icpu tensor: " + name);
         return it->second;
+    }
+
+    const CpuTensor& req_1d(const std::string& name, uint32_t len, uint32_t dmask = DMASK_F32) const {
+        return validate_tensor_1d(req(name), len, dmask);
+    }
+
+    const CpuTensor& req_2d(const std::string& name, uint32_t rows, uint32_t cols, uint32_t dmask = DMASK_LINEAR_ANY) const {
+        return validate_tensor_2d(req(name), rows, cols, dmask);
+    }
+
+    const CpuTensor& req_head_norm(const std::string& name, uint32_t heads, uint32_t hd) const {
+        return validate_tensor_head_norm(req(name), heads, hd);
     }
 
     const CpuTensor* find(const std::string& name) const {
@@ -304,29 +518,50 @@ struct IlfmCodecStore {
         tensors.clear();
         mmap.open(path);
         if (mmap.size() < sizeof(IlfmHeader)) throw std::runtime_error("Truncated .ilfm header");
+        if ((reinterpret_cast<uintptr_t>(mmap.data()) & 63u) != 0) {
+            throw std::runtime_error("Unaligned mmap base pointer (must be 64-byte aligned)");
+        }
         const auto* hdr = reinterpret_cast<const IlfmHeader*>(mmap.data());
         if (std::memcmp(hdr->magic, "ILFM", 4) != 0 || hdr->version != 1) {
             throw std::runtime_error("Invalid .ilfm magic or version: " + path);
         }
         flags = hdr->flags;
-        if (hdr->meta_offset + hdr->meta_len > mmap.size()) {
+        constexpr uint64_t MAX_META_LEN = 64ull * 1024ull * 1024ull;
+        uint64_t dir_bytes = (uint64_t)hdr->n_tensors * (uint64_t)sizeof(IlfmDirEntry);
+        if (!range_fits_u64(sizeof(IlfmHeader), dir_bytes, mmap.size())) {
+            throw std::runtime_error("Truncated or corrupt .ilfm directory table");
+        }
+        if (!range_fits_u64(hdr->meta_offset, hdr->meta_len, mmap.size()) || hdr->meta_len > MAX_META_LEN) {
             throw std::runtime_error("Corrupt .ilfm metadata bounds");
         }
         meta_json.assign(reinterpret_cast<const char*>(mmap.data() + hdr->meta_offset), (size_t)hdr->meta_len);
         const auto* dir = reinterpret_cast<const IlfmDirEntry*>(mmap.data() + sizeof(IlfmHeader));
         for (uint32_t i = 0; i < hdr->n_tensors; ++i) {
             const auto& e = dir[i];
-            if (e.offset + e.nbytes > mmap.size()) {
+            if (!range_fits_u64(e.offset, e.nbytes, mmap.size())) {
                 throw std::runtime_error("Corrupt .ilfm tensor bounds");
+            }
+            if ((e.offset & 63u) != 0) {
+                throw std::runtime_error("Unaligned .ilfm tensor offset (must be 64-byte aligned)");
+            }
+            uint64_t min_bytes = 0;
+            if (!expected_tensor_min_bytes(e.dtype, e.ndim, e.dims, min_bytes) || e.nbytes < min_bytes) {
+                throw std::runtime_error("Corrupt .ilfm tensor shape/dtype/size");
             }
             CpuTensor t;
             t.name = std::string(e.name, strnlen(e.name, 64));
+            if (t.name.empty()) {
+                throw std::runtime_error("Empty .ilfm tensor name");
+            }
             t.dtype = static_cast<TensorDtype>(e.dtype);
             t.ndim = e.ndim;
             for (int d = 0; d < 4; ++d) t.dims[d] = e.dims[d];
             t.data = mmap.data() + e.offset;
             t.nbytes = e.nbytes;
-            tensors.emplace(t.name, std::move(t));
+            auto ins = tensors.emplace(t.name, std::move(t));
+            if (!ins.second) {
+                throw std::runtime_error("Duplicate .ilfm tensor name: " + ins.first->first);
+            }
         }
     }
 
@@ -334,6 +569,14 @@ struct IlfmCodecStore {
         auto it = tensors.find(name);
         if (it == tensors.end()) throw std::runtime_error("Missing .ilfm tensor: " + name);
         return it->second;
+    }
+
+    const CpuTensor& req_1d(const std::string& name, uint32_t len, uint32_t dmask = DMASK_F32) const {
+        return validate_tensor_1d(req(name), len, dmask);
+    }
+
+    const CpuTensor& req_2d(const std::string& name, uint32_t rows, uint32_t cols, uint32_t dmask = DMASK_LINEAR_F32) const {
+        return validate_tensor_2d(req(name), rows, cols, dmask);
     }
 
     const CpuTensor* find(const std::string& name) const {
@@ -352,8 +595,13 @@ struct IlfmCodecStore {
 //   - Safe chunk scanning regardless of fmt/data chunk ordering + optional max_sec cap
 // ============================================================================
 inline std::vector<float> load_wav_mono(const std::string& path, int& out_sr, float max_sec = 0.0f) {
-    std::ifstream f(utf8_to_fs_path(path), std::ios::binary);
+    std::ifstream f(utf8_to_fs_path(path), std::ios::binary | std::ios::ate);
     if (!f) throw std::runtime_error("Cannot open WAV: " + path);
+    std::streampos end_pos = f.tellg();
+    if (end_pos < 12) throw std::runtime_error("Truncated RIFF/WAVE header: " + path);
+    const uint64_t file_size = (uint64_t)end_pos;
+    f.seekg(0, std::ios::beg);
+
     char riff[12];
     f.read(riff, 12);
     if (!f || std::memcmp(riff, "RIFF", 4) != 0 || std::memcmp(riff + 8, "WAVE", 4) != 0) {
@@ -364,15 +612,27 @@ inline std::vector<float> load_wav_mono(const std::string& path, int& out_sr, fl
     bool got_fmt = false, got_data = false;
     std::vector<uint8_t> raw_data;
     while (f && !(got_fmt && got_data)) {
+        std::streampos hdr_pos = f.tellg();
+        if (hdr_pos < 0 || (uint64_t)hdr_pos + 8u > file_size) break;
         char cid[4];
         uint32_t csz = 0;
         f.read(cid, 4);
         f.read(reinterpret_cast<char*>(&csz), 4);
         if (!f) break;
-        if (std::memcmp(cid, "fmt ", 4) == 0 && csz >= 16) {
+        uint64_t data_pos = (uint64_t)hdr_pos + 8u;
+        if ((uint64_t)csz > file_size - data_pos) {
+            throw std::runtime_error("Truncated WAV chunk: " + path);
+        }
+        if (std::memcmp(cid, "fmt ", 4) == 0) {
+            constexpr uint32_t MAX_FMT_BYTES = 65536u;
+            if (csz < 16u || csz > MAX_FMT_BYTES) {
+                throw std::runtime_error("Corrupt WAV fmt chunk size: " + path);
+            }
             std::vector<uint8_t> fb(csz);
             f.read(reinterpret_cast<char*>(fb.data()), (std::streamsize)csz);
-            if (!f) break;
+            if (!f || (size_t)f.gcount() != (size_t)csz) {
+                throw std::runtime_error("Truncated WAV fmt chunk: " + path);
+            }
             std::memcpy(&audio_fmt, fb.data() + 0, 2);
             std::memcpy(&channels,  fb.data() + 2, 2);
             std::memcpy(&sr,        fb.data() + 4, 4);
@@ -383,19 +643,32 @@ inline std::vector<float> load_wav_mono(const std::string& path, int& out_sr, fl
             got_fmt = true;
         } else if (std::memcmp(cid, "data", 4) == 0) {
             constexpr uint32_t MAX_WAV_BYTES = 256u * 1024u * 1024u;
-            uint32_t to_read = std::min(csz, MAX_WAV_BYTES);
-            raw_data.resize(to_read);
-            f.read(reinterpret_cast<char*>(raw_data.data()), (std::streamsize)to_read);
-            raw_data.resize((size_t)f.gcount());
-            if (csz > to_read) f.seekg((std::streamoff)(csz - to_read), std::ios::cur);
+            if (csz > MAX_WAV_BYTES) {
+                throw std::runtime_error("WAV data chunk exceeds size limit: " + path);
+            }
+            raw_data.resize(csz);
+            if (csz > 0) {
+                f.read(reinterpret_cast<char*>(raw_data.data()), (std::streamsize)csz);
+                if (!f || (size_t)f.gcount() != (size_t)csz) {
+                    throw std::runtime_error("Truncated WAV data chunk: " + path);
+                }
+            }
             got_data = true;
         } else {
             f.seekg((std::streamoff)csz, std::ios::cur);
         }
-        if (csz & 1u) f.seekg(1, std::ios::cur);
+        if (csz & 1u) {
+            if (data_pos + (uint64_t)csz < file_size) f.seekg(1, std::ios::cur);
+        }
     }
     if (!got_fmt || !got_data || sr == 0 || channels == 0 || bits == 0 || raw_data.empty()) {
         throw std::runtime_error("Corrupt or empty WAV: " + path);
+    }
+    if (sr < 8000u || sr > 384000u) {
+        throw std::runtime_error("Unsupported WAV sample rate (" + std::to_string(sr) + " Hz): " + path);
+    }
+    if (channels > 16u) {
+        throw std::runtime_error("Unsupported WAV channel count (" + std::to_string(channels) + "): " + path);
     }
     bool fmt_ok = (audio_fmt == 1 && (bits == 8 || bits == 16 || bits == 24 || bits == 32)) ||
                   (audio_fmt == 3 && (bits == 32 || bits == 64));
@@ -405,7 +678,11 @@ inline std::vector<float> load_wav_mono(const std::string& path, int& out_sr, fl
     }
     out_sr = (int)sr;
     size_t bps = bits / 8;
-    size_t n_frames = raw_data.size() / (bps * channels);
+    size_t frame_bytes = bps * channels;
+    if ((raw_data.size() % frame_bytes) != 0) {
+        throw std::runtime_error("Incomplete WAV frame data: " + path);
+    }
+    size_t n_frames = raw_data.size() / frame_bytes;
     if (max_sec > 0.0f) {
         size_t cap_frames = (size_t)std::llround((double)sr * (double)max_sec);
         if (cap_frames > 0 && n_frames > cap_frames) n_frames = cap_frames;
@@ -426,13 +703,16 @@ inline std::vector<float> load_wav_mono(const std::string& path, int& out_sr, fl
             } else if (audio_fmt == 1 && bits == 32) {
                 int32_t s; std::memcpy(&s, p, 4); v = (double)s / 2147483648.0;
             } else if (audio_fmt == 3 && bits == 32) {
-                float s; std::memcpy(&s, p, 4); v = (double)s;
+                float s; std::memcpy(&s, p, 4);
+                v = std::isfinite(s) ? (double)s : 0.0;
             } else if (audio_fmt == 3 && bits == 64) {
-                double s; std::memcpy(&s, p, 8); v = s;
+                double s; std::memcpy(&s, p, 8);
+                v = std::isfinite(s) ? s : 0.0;
             }
             sum += v;
         }
-        mono[i] = (float)(sum / (double)channels);
+        float mv = (float)(sum / (double)channels);
+        mono[i] = std::isfinite(mv) ? mv : 0.0f;
     }
     return mono;
 }

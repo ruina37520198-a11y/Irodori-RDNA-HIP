@@ -3,10 +3,13 @@
 #include "rdna_ird_engine.cuh"
 
 #include <atomic>
+#include <condition_variable>
 #include <csignal>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -76,6 +79,44 @@ inline int ird_wait_sock(ird_sock_t s, bool for_write, int wait_ms) {
     int r = poll(&pfd, 1, wait_ms);
     if (r < 0 && errno == EINTR) return 0;
     return r;
+#endif
+}
+
+// Non-blocking peer error/reset probe:
+//   ONLY treats definitive socket errors/resets (SO_ERROR != 0, POLLERR, POLLNVAL, or POSIX bidirectional POLLHUP)
+//   as disconnected prior to writing. NEVER cancels valid TCP half-close (shutdown(SHUT_WR)/SD_SEND EOF)!
+inline bool ird_is_client_disconnected(ird_sock_t s) {
+    if (s == IRD_INVALID_SOCK) return true;
+    int sock_err = 0;
+#ifdef _WIN32
+    int err_len = (int)sizeof(sock_err);
+    if (getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&sock_err), &err_len) != 0) return true;
+    if (sock_err != 0) return true;
+    WSAPOLLFD pfd{};
+    pfd.fd = s;
+    pfd.events = 0; // On Winsock, POLLHUP fires on peer SHUT_WR FIN, so check ONLY POLLERR | POLLNVAL!
+    int r = WSAPoll(&pfd, 1, 0);
+    if (r < 0) return !ird_wait_eintr();
+    if (r > 0 && (pfd.revents & (POLLERR | POLLNVAL))) return true;
+    fd_set efds;
+    FD_ZERO(&efds);
+    FD_SET(s, &efds);
+    timeval tv{0, 0};
+    int sr = select(0, nullptr, nullptr, &efds, &tv);
+    if (sr < 0) return !ird_wait_eintr();
+    if (sr > 0 && FD_ISSET(s, &efds)) return true;
+    return false;
+#else
+    socklen_t err_len = sizeof(sock_err);
+    if (getsockopt(s, SOL_SOCKET, SO_ERROR, &sock_err, &err_len) != 0) return true;
+    if (sock_err != 0) return true;
+    pollfd pfd{};
+    pfd.fd = s;
+    pfd.events = 0; // Reports POLLERR | POLLHUP | POLLNVAL only (NOT POLLRDHUP / peer SHUT_WR EOF!)
+    int r = poll(&pfd, 1, 0);
+    if (r < 0) return errno != EINTR;
+    if (r > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) return true;
+    return false;
 #endif
 }
 
@@ -314,7 +355,7 @@ inline bool parse_speech_json(const std::string& body, JsonReq& req) {
         } else if (key == "duration_scale") {
             double v; if (!read_num(v) || v < 0.0 || v > 10.0) return false; req.duration_scale = (float)v;
         } else if (key == "seconds") {
-            double v; if (!read_num(v) || v < 0.0 || v > 120.0) return false; req.seconds = (float)v;
+            double v; if (!read_num(v) || v < 0.0 || v > 60.0) return false; req.seconds = (float)v;
         } else if (key == "num_steps") {
             double v; if (!read_num(v) || v < 0.0 || v > 200.0 || std::floor(v) != v) return false; req.num_steps = (int)v;
         } else if (key == "seed") {
@@ -434,6 +475,135 @@ inline void set_sock_timeouts(ird_sock_t s, int recv_ms, int send_ms) {
 #endif
 }
 
+inline bool is_http_token_char(unsigned char c) {
+    if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) return true;
+    switch (c) {
+        case '!': case '#': case '$': case '%': case '&': case '\'': case '*':
+        case '+': case '-': case '.': case '^': case '_': case '`': case '|': case '~':
+            return true;
+        default:
+            return false;
+    }
+}
+
+struct ParsedHeaders {
+    size_t content_len = 0;
+    bool   expect_100_continue = false;
+    bool   ok = false;
+};
+
+// Parse HTTP/1.1 header block [0 .. header_end) cleanly; detects Expect: 100-continue and validates Content-Length!
+inline ParsedHeaders parse_http_headers(const std::string& req_buf, size_t header_end, size_t max_body_bytes) {
+    ParsedHeaders out{};
+    size_t pos = req_buf.find("\r\n");
+    if (pos == std::string::npos || pos > header_end) return out;
+    pos += 2;
+    bool seen_cl = false;
+    while (pos < header_end) {
+        size_t eol = req_buf.find("\r\n", pos);
+        if (eol == std::string::npos || eol > header_end) eol = header_end;
+        size_t colon = req_buf.find(':', pos);
+        if (colon == std::string::npos || colon >= eol || colon == pos) return out;
+        std::string hname = req_buf.substr(pos, colon - pos);
+        for (auto& c : hname) {
+            if (!is_http_token_char((unsigned char)c)) return out;
+            c = (char)std::tolower((unsigned char)c);
+        }
+        size_t vs = colon + 1;
+        while (vs < eol && (req_buf[vs] == ' ' || req_buf[vs] == '\t')) ++vs;
+        size_t ve = eol;
+        while (ve > vs && (req_buf[ve - 1] == ' ' || req_buf[ve - 1] == '\t')) --ve;
+        std::string hval = req_buf.substr(vs, ve - vs);
+        if (hname == "transfer-encoding") return out;
+        if (hname == "content-length") {
+            if (seen_cl || hval.empty()) return out;
+            for (char dc : hval) {
+                if (!std::isdigit((unsigned char)dc)) return out;
+            }
+            try { out.content_len = (size_t)std::stoull(hval); }
+            catch (...) { return out; }
+            seen_cl = true;
+        } else if (hname == "expect") {
+            std::string low = hval;
+            for (auto& c : low) c = (char)std::tolower((unsigned char)c);
+            if (low == "100-continue") out.expect_100_continue = true;
+        }
+        pos = (eol < header_end) ? (eol + 2) : header_end;
+    }
+    if (out.content_len > max_body_bytes) return out;
+    out.ok = true;
+    return out;
+}
+
+// Bounded per-request SPSC chunk queue: decouples slow TCP send_all() from GPU synth_mtx!
+struct StreamChunkQueue {
+    static constexpr size_t MAX_QUEUED_BYTES = 6u * 1024u * 1024u + 65536u; // >= max 60s 48kHz PCM16 (~5.49 MiB)
+    std::mutex mtx;
+    std::condition_variable cv_not_empty;
+    std::condition_variable cv_not_full;
+    std::deque<std::vector<uint8_t>> chunks;
+    size_t queued_bytes = 0;
+    bool finished = false;
+    std::atomic<bool> aborted{false};
+
+    bool is_aborted() const noexcept { return aborted.load(std::memory_order_acquire); }
+
+    bool push(std::vector<uint8_t>&& data, int timeout_ms = 3000) {
+        if (data.empty()) return !is_aborted();
+        size_t sz = data.size();
+        std::unique_lock<std::mutex> lk(mtx);
+        if (!cv_not_full.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&]() {
+            return aborted.load(std::memory_order_acquire) || finished ||
+                   (queued_bytes == 0) || (queued_bytes + sz <= MAX_QUEUED_BYTES);
+        })) {
+            aborted.store(true, std::memory_order_release);
+            cv_not_empty.notify_one();
+            return false;
+        }
+        if (aborted.load(std::memory_order_acquire) || finished) return false;
+        chunks.push_back(std::move(data));
+        queued_bytes += sz;
+        lk.unlock();
+        cv_not_empty.notify_one();
+        return true;
+    }
+
+    bool pop(std::vector<uint8_t>& out) {
+        std::unique_lock<std::mutex> lk(mtx);
+        cv_not_empty.wait(lk, [&]() {
+            return !chunks.empty() || finished || aborted.load(std::memory_order_acquire);
+        });
+        if (aborted.load(std::memory_order_acquire) || chunks.empty()) return false;
+        out = std::move(chunks.front());
+        chunks.pop_front();
+        queued_bytes -= out.size();
+        lk.unlock();
+        cv_not_full.notify_one();
+        return true;
+    }
+
+    void finish() {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            finished = true;
+        }
+        cv_not_empty.notify_all();
+        cv_not_full.notify_all();
+    }
+
+    void abort() {
+        aborted.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            chunks.clear();
+            queued_bytes = 0;
+            finished = true;
+        }
+        cv_not_empty.notify_all();
+        cv_not_full.notify_all();
+    }
+};
+
 inline int run_server(IrdEngine& engine, const std::string& host, int port, const std::string& model_name) {
     struct ServerScope {
         ird_sock_t srv = IRD_INVALID_SOCK;
@@ -483,8 +653,10 @@ inline int run_server(IrdEngine& engine, const std::string& host, int port, cons
     std::fflush(stderr);
 
     std::atomic<uint32_t> seed_counter{1000};
+    std::atomic<int> active_synth_slots{0};
     const std::string escaped_model = json_escape_str(model_name);
-    constexpr int MAX_CONNS = 8;
+    constexpr int MAX_SYNTH_CONNS = 8;  // Synthesis queue cap (POST /v1/audio/speech only!)
+    constexpr int MAX_TOTAL_CONNS = 32; // Total connection threads (24 dedicated headroom slots for /healthz, /v1/models, OPTIONS!)
 
     // Joinable worker pool (reaped on accept + guaranteed join-all on return/exception -> zero UAF / premature WSACleanup!)
     struct WorkerSlot {
@@ -512,20 +684,9 @@ inline int run_server(IrdEngine& engine, const std::string& host, int port, cons
         }
         ~WorkerPoolGuard() { join_all(); }
     } workers;
-    workers.slots.reserve(MAX_CONNS);
+    workers.slots.reserve(MAX_TOTAL_CONNS);
 
-    auto is_http_token_char = [](unsigned char c) -> bool {
-        if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) return true;
-        switch (c) {
-            case '!': case '#': case '$': case '%': case '&': case '\'': case '*':
-            case '+': case '-': case '.': case '^': case '_': case '`': case '|': case '~':
-                return true;
-            default:
-                return false;
-        }
-    };
-
-    auto handle_client = [&engine, &seed_counter, &escaped_model, is_http_token_char](ird_sock_t cli, std::atomic<bool>* done_flag) {
+    auto handle_client = [&engine, &seed_counter, &active_synth_slots, &escaped_model](ird_sock_t cli, std::atomic<bool>* done_flag) {
         struct ConnGuard {
             ird_sock_t s;
             std::atomic<bool>* done;
@@ -576,40 +737,17 @@ inline int run_server(IrdEngine& engine, const std::string& host, int port, cons
                 }
                 if (header_end != std::string::npos) {
                     if (header_end > MAX_HDR_BYTES) { bad_req = true; break; }
-                    bool seen_cl = false;
-                    size_t pos = req_buf.find("\r\n");
-                    if (pos == std::string::npos || pos > header_end) { bad_req = true; break; }
-                    pos += 2;
-                    while (pos < header_end) {
-                        size_t eol = req_buf.find("\r\n", pos);
-                        if (eol == std::string::npos || eol > header_end) eol = header_end;
-                        size_t colon = req_buf.find(':', pos);
-                        if (colon == std::string::npos || colon >= eol || colon == pos) { bad_req = true; break; }
-                        std::string hname = req_buf.substr(pos, colon - pos);
-                        for (auto& c : hname) {
-                            if (!is_http_token_char((unsigned char)c)) { bad_req = true; break; }
-                            c = (char)std::tolower((unsigned char)c);
+                    ParsedHeaders ph = parse_http_headers(req_buf, header_end, MAX_BODY_BYTES);
+                    if (!ph.ok) { bad_req = true; break; }
+                    content_len = ph.content_len;
+                    // Reply 100 Continue immediately when requested and body has not arrived yet (eliminates 1s curl delay!)
+                    if (ph.expect_100_continue && req_buf.size() < header_end + 4 + content_len) {
+                        static constexpr char kContinue[] = "HTTP/1.1 100 Continue\r\n\r\n";
+                        if (!send_all(cli, kContinue, sizeof(kContinue) - 1, 5)) {
+                            bad_req = true;
+                            break;
                         }
-                        if (bad_req) break;
-                        size_t vs = colon + 1;
-                        while (vs < eol && (req_buf[vs] == ' ' || req_buf[vs] == '\t')) ++vs;
-                        size_t ve = eol;
-                        while (ve > vs && (req_buf[ve - 1] == ' ' || req_buf[ve - 1] == '\t')) --ve;
-                        std::string hval = req_buf.substr(vs, ve - vs);
-                        if (hname == "transfer-encoding") { bad_req = true; break; }
-                        if (hname == "content-length") {
-                            if (seen_cl || hval.empty()) { bad_req = true; break; }
-                            for (char dc : hval) {
-                                if (!std::isdigit((unsigned char)dc)) { bad_req = true; break; }
-                            }
-                            if (bad_req) break;
-                            try { content_len = (size_t)std::stoull(hval); }
-                            catch (...) { bad_req = true; break; }
-                            seen_cl = true;
-                        }
-                        pos = (eol < header_end) ? (eol + 2) : header_end;
                     }
-                    if (bad_req || content_len > MAX_BODY_BYTES) { bad_req = true; break; }
                 }
             }
             if (header_end != std::string::npos && req_buf.size() >= header_end + 4 + content_len) break;
@@ -636,7 +774,15 @@ inline int run_server(IrdEngine& engine, const std::string& host, int port, cons
         size_t qpos = raw_target.find('?');
         std::string path = (qpos == std::string::npos) ? raw_target : raw_target.substr(0, qpos);
 
-        if (method == "GET" && (path == "/healthz" || path == "/health")) {
+        // Control / health endpoints ALWAYS bypass the 8-slot synthesis queue and synth_mtx!
+        if (method == "OPTIONS") {
+            static constexpr char kOpt[] =
+                "HTTP/1.1 204 No Content\r\n"
+                "Allow: GET, POST, OPTIONS\r\n"
+                "Content-Length: 0\r\n"
+                "Connection: close\r\n\r\n";
+            (void)send_all(cli, kOpt, sizeof(kOpt) - 1, 5);
+        } else if (method == "GET" && (path == "/healthz" || path == "/health")) {
             const char* inst_env = std::getenv("IRODORI_INSTANCE_ID");
             std::string hjson = "{\"status\":\"ok\",\"engine\":\"rdna_irodori\",\"sample_rate\":48000,\"streaming_wav\":true,\"dynamic_lora_scale\":true,\"cpu_encoders\":";
             hjson += (engine.cpu_encoders_mode ? "true" : "false");
@@ -661,6 +807,24 @@ inline int run_server(IrdEngine& engine, const std::string& host, int port, cons
         } else if (method == "GET" && path == "/v1/models") {
             send_json(cli, 200, "OK", "{\"object\":\"list\",\"data\":[{\"id\":\"" + escaped_model + "\",\"object\":\"model\"}]}");
         } else if (method == "POST" && path == "/v1/audio/speech") {
+            // Enforce 8-slot synthesis queue ONLY on /v1/audio/speech (never starves /healthz, /v1/models, OPTIONS!)
+            int cur_slots = active_synth_slots.load(std::memory_order_acquire);
+            bool acquired = false;
+            while (cur_slots < MAX_SYNTH_CONNS) {
+                if (active_synth_slots.compare_exchange_weak(cur_slots, cur_slots + 1, std::memory_order_acq_rel)) {
+                    acquired = true;
+                    break;
+                }
+            }
+            if (!acquired) {
+                send_json(cli, 503, "Service Unavailable", "{\"error\":{\"message\":\"server_busy\"}}", 2);
+                return;
+            }
+            struct SynthSlotGuard {
+                std::atomic<int>& cnt;
+                ~SynthSlotGuard() { cnt.fetch_sub(1, std::memory_order_acq_rel); }
+            } slot_guard{active_synth_slots};
+
             JsonReq jr;
             std::string fmt = "wav";
             if (!parse_speech_json(body, jr)) {
@@ -699,14 +863,46 @@ inline int run_server(IrdEngine& engine, const std::string& host, int port, cons
                         sp.trim_tail = jr.trim_tail;
 
                         IrdSynthTimings tm{};
-                        bool headers_sent = false;
-                        bool send_ok = true;
+                        std::atomic<bool> headers_sent{false};
+                        std::atomic<bool> send_ok{true};
+                        std::atomic<size_t> http_hdr_len{0};
+                        std::atomic<size_t> sent_bytes{0};
                         size_t total_body_bytes = 0;
-                        size_t sent_bytes = 0;
+                        size_t queued_body_bytes = 0;
                         std::string http_hdr;
                         uint8_t wav_hdr[44];
-                        std::vector<int16_t> pcm16_aligned; // Properly aligned PCM16 buffer (fixes UB on odd HTTP header length!)
-                        std::vector<uint8_t> chunk_wire;
+                        std::vector<int16_t> pcm16_aligned;
+
+                        // Bounded SPSC queue + dedicated sender thread decouples send_all() completely from GPU synth_mtx!
+                        StreamChunkQueue sq;
+                        std::thread sender_th([&]() {
+                            std::vector<uint8_t> wire;
+                            bool first = true;
+                            while (sq.pop(wire)) {
+                                if (!send_all(cli, wire.data(), wire.size())) {
+                                    send_ok.store(false, std::memory_order_release);
+                                    sq.abort();
+                                    break;
+                                }
+                                size_t hlen = first ? http_hdr_len.load(std::memory_order_acquire) : 0u;
+                                sent_bytes.fetch_add(wire.size() >= hlen ? (wire.size() - hlen) : 0u, std::memory_order_relaxed);
+                                first = false;
+                            }
+                        });
+                        struct SenderJoinGuard {
+                            StreamChunkQueue& q;
+                            std::thread& th;
+                            ~SenderJoinGuard() {
+                                q.finish();
+                                if (th.joinable()) th.join();
+                            }
+                        } sender_guard{sq, sender_th};
+
+                        auto cancel_fn = [&]() -> bool {
+                            if (g_stop_flag.load() || sq.is_aborted()) return true;
+                            if (!headers_sent.load(std::memory_order_acquire) && ird_is_client_disconnected(cli)) return true;
+                            return false;
+                        };
 
                         try {
                             engine.synthesize_streaming(
@@ -727,9 +923,9 @@ inline int run_server(IrdEngine& engine, const std::string& host, int port, cons
                                 [&](const float* pcm, size_t n_samp, int chunk_idx) -> bool {
                                     size_t pcm_bytes = n_samp * 2u;
                                     size_t hdr_payload = (chunk_idx == 0 && want_wav) ? 44u : 0u;
-                                    if (sent_bytes + hdr_payload + pcm_bytes > total_body_bytes) {
-                                        size_t rem = (total_body_bytes > sent_bytes + hdr_payload)
-                                            ? (total_body_bytes - sent_bytes - hdr_payload) : 0u;
+                                    if (queued_body_bytes + hdr_payload + pcm_bytes > total_body_bytes) {
+                                        size_t rem = (total_body_bytes > queued_body_bytes + hdr_payload)
+                                            ? (total_body_bytes - queued_body_bytes - hdr_payload) : 0u;
                                         pcm_bytes = rem & ~size_t(1u);
                                         n_samp = pcm_bytes / 2u;
                                     }
@@ -737,33 +933,50 @@ inline int run_server(IrdEngine& engine, const std::string& host, int port, cons
                                     ird_float_to_pcm16(pcm, pcm16_aligned.data(), n_samp);
                                     if (chunk_idx == 0) {
                                         // Coalesce HTTP header + optional 44-byte WAV header + Chunk 0 PCM16 into ONE TCP flush!
-                                        chunk_wire.resize(http_hdr.size() + hdr_payload + pcm_bytes);
+                                        std::vector<uint8_t> chunk_wire(http_hdr.size() + hdr_payload + pcm_bytes);
                                         std::memcpy(chunk_wire.data(), http_hdr.data(), http_hdr.size());
                                         if (want_wav) std::memcpy(chunk_wire.data() + http_hdr.size(), wav_hdr, 44);
                                         if (pcm_bytes > 0) std::memcpy(chunk_wire.data() + http_hdr.size() + hdr_payload, pcm16_aligned.data(), pcm_bytes);
-                                        headers_sent = true;
-                                        send_ok = send_all(cli, chunk_wire.data(), chunk_wire.size());
-                                        if (send_ok) sent_bytes += hdr_payload + pcm_bytes;
-                                        return send_ok;
+                                        http_hdr_len.store(http_hdr.size(), std::memory_order_release);
+                                        headers_sent.store(true, std::memory_order_release);
+                                        bool ok = sq.push(std::move(chunk_wire));
+                                        if (ok) queued_body_bytes += hdr_payload + pcm_bytes;
+                                        return ok;
                                     }
-                                    if (pcm_bytes == 0) return true;
-                                    send_ok = send_all(cli, pcm16_aligned.data(), pcm_bytes);
-                                    if (send_ok) sent_bytes += pcm_bytes;
-                                    return send_ok;
+                                    if (pcm_bytes == 0) return !sq.is_aborted();
+                                    std::vector<uint8_t> chunk_wire(pcm_bytes);
+                                    std::memcpy(chunk_wire.data(), pcm16_aligned.data(), pcm_bytes);
+                                    bool ok = sq.push(std::move(chunk_wire));
+                                    if (ok) queued_body_bytes += pcm_bytes;
+                                    return ok;
                                 },
-                                &tm);
-                            if (send_ok && headers_sent && sent_bytes != total_body_bytes) {
-                                std::fprintf(stderr, "[HTTP WARN] streamed bytes mismatch: %zu != %zu\n", sent_bytes, total_body_bytes);
+                                &tm, nullptr, nullptr, cancel_fn);
+
+                            // synth_mtx is NOW RELEASED! Finish draining TCP send queue completely outside GPU lock!
+                            sq.finish();
+                            if (sender_th.joinable()) sender_th.join();
+
+                            const bool ok_final = send_ok.load(std::memory_order_acquire) && !sq.is_aborted();
+                            const size_t sb_final = sent_bytes.load(std::memory_order_relaxed);
+                            if (!headers_sent.load(std::memory_order_acquire)) {
+                                std::fprintf(stderr, "[HTTP CANCEL] client disconnected before audio stream\n");
+                                std::fflush(stderr);
+                            } else {
+                                if (ok_final && sb_final != total_body_bytes) {
+                                    std::fprintf(stderr, "[HTTP WARN] streamed bytes mismatch: %zu != %zu\n", sb_final, total_body_bytes);
+                                }
+                                std::fprintf(stderr, "[HTTP 200] frames=%d/%d audio=%.2fs ttfa=%.1fms total=%.1fms (dit=%.1fms dec=%.1fms RTF=%.3f) bytes=%zu/%zu%s\n",
+                                             tm.trimmed_frames, tm.frames, tm.audio_sec, tm.ttfa_ms, tm.total_ms, tm.dit_ms, tm.dec_ms,
+                                             (tm.total_ms / 1000.0) / std::max(tm.audio_sec, 1e-6),
+                                             sb_final, total_body_bytes, ok_final ? "" : " (client_aborted)");
+                                std::fflush(stderr);
                             }
-                            std::fprintf(stderr, "[HTTP 200] frames=%d/%d audio=%.2fs ttfa=%.1fms total=%.1fms (dit=%.1fms dec=%.1fms RTF=%.3f) bytes=%zu/%zu%s\n",
-                                         tm.trimmed_frames, tm.frames, tm.audio_sec, tm.ttfa_ms, tm.total_ms, tm.dit_ms, tm.dec_ms,
-                                         (tm.total_ms / 1000.0) / std::max(tm.audio_sec, 1e-6),
-                                         sent_bytes, total_body_bytes, send_ok ? "" : " (client_aborted)");
-                            std::fflush(stderr);
                         } catch (const std::exception& ex) {
+                            sq.abort();
+                            if (sender_th.joinable()) sender_th.join();
                             std::fprintf(stderr, "[HTTP 500] synthesis error: %s\n", ex.what());
                             std::fflush(stderr);
-                            if (!headers_sent) {
+                            if (!headers_sent.load(std::memory_order_acquire)) {
                                 send_json(cli, 500, "Internal Server Error", "{\"error\":{\"message\":\"synthesis_failed\"}}");
                             }
                         }
@@ -791,7 +1004,7 @@ inline int run_server(IrdEngine& engine, const std::string& host, int port, cons
             continue;
         }
         workers.reap_finished();
-        if ((int)workers.slots.size() >= MAX_CONNS) {
+        if ((int)workers.slots.size() >= MAX_TOTAL_CONNS) {
             set_sock_timeouts(cli, 2000, 2000);
             send_json(cli, 503, "Service Unavailable", "{\"error\":{\"message\":\"server_busy\"}}", 2);
             ird_close_sock(cli);

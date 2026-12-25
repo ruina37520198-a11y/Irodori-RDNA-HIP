@@ -178,6 +178,11 @@ struct LfmFastDecoderCpu {
     static constexpr int HOP         = 320;
     static constexpr int SAMPLE_RATE = 24000;
     static constexpr int SPF         = UPSAMPLE * HOP; // 960 samples/latent frame
+    // Right receptive-field pad in latent frames:
+    //   3 WindowAttention(window=30 -> +90) + 5 ShortConv(K=7 -> +15) = +105 upsampled frames
+    //   + overlap-add lookahead (+1 frame at 3*kept+1) -> max upsampled index 3*kept+106 -> latent kept+35
+    //   => dec_frames must include index kept+35, i.e. kept + 36!
+    static constexpr int RF_PAD      = 36;
     static constexpr float MAX_LOG_MAG = 8.0f;
     static constexpr float OUTPUT_GAIN = 0.92f;
 
@@ -198,77 +203,100 @@ struct LfmFastDecoderCpu {
     const CpuTensor *head_w = nullptr, *head_b = nullptr;
     LayerW layers[NUM_LAYERS];
     Irfft1280Plan fft_plan;
+    bool bound = false;
+
+    // Persistent 64B-aligned workspaces (zero per-call malloc/page-faults!)
+    mutable AlignedVec<float> ws_x_lat, ws_x, ws_rope_cos, ws_rope_sin;
+    mutable AlignedVec<float> ws_h, ws_op_out, ws_bch, ws_bh, ws_cv;
+    mutable AlignedVec<float> ws_qkv, ws_g_buf, ws_Q, ws_K, ws_V, ws_attn;
+    mutable AlignedVec<float> ws_m13, ws_swi, ws_head_out, ws_frames, ws_ola, ws_env;
+    mutable int cached_rope_T = 0;
+
+    void ensure_rope(int T) const {
+        if (T <= cached_rope_T) return;
+        // Transactional multi-buffer rebuild: never leave cached_rope_T out of sync on bad_alloc!
+        AlignedVec<float> new_cos, new_sin;
+        float* rc = new_cos.ensure((size_t)T * 16);
+        float* rs = new_sin.ensure((size_t)T * 16);
+        for (int t = 0; t < T; ++t) {
+            for (int d = 0; d < 16; ++d) {
+                double f = 1.0 / std::pow(1000000.0, (double)(2 * d) / 32.0);
+                rc[(size_t)t * 16 + d] = (float)std::cos((double)t * f);
+                rs[(size_t)t * 16 + d] = (float)std::sin((double)t * f);
+            }
+        }
+        ws_rope_cos.swap(new_cos);
+        ws_rope_sin.swap(new_sin);
+        cached_rope_T = T;
+    }
 
     void bind(const IlfmCodecStore& store) {
-        in_w   = &store.req("dec.in_proj.weight");
-        in_b   = &store.req("dec.in_proj.bias");
-        norm_w = &store.req("dec.norm.weight");
-        head_w = &store.req("dec.head.weight");
-        head_b = &store.req("dec.head.bias");
+        bound = false;
+        in_w   = &store.req_2d("dec.in_proj.weight", DIM, LAT_DIM, DMASK_LINEAR_F32);
+        in_b   = &store.req_1d("dec.in_proj.bias", DIM);
+        norm_w = &store.req_1d("dec.norm.weight", DIM);
+        head_w = &store.req_2d("dec.head.weight", N_FFT + 2, DIM, DMASK_LINEAR_F32);
+        head_b = &store.req_1d("dec.head.bias", N_FFT + 2);
         for (int i = 0; i < NUM_LAYERS; ++i) {
             std::string dp = "dec.b" + std::to_string(i) + ".";
             auto& L = layers[i];
             L.is_attn      = (i == 2 || i == 4 || i == 6);
-            L.op_in_norm   = &store.req(dp + "op_in_norm");
-            L.op_out_norm  = &store.req(dp + "op_out_norm");
-            L.ffn_in_norm  = &store.req(dp + "ffn_in_norm");
-            L.ffn_out_norm = &store.req(dp + "ffn_out_norm");
+            L.op_in_norm   = &store.req_1d(dp + "op_in_norm", DIM);
+            L.op_out_norm  = &store.req_1d(dp + "op_out_norm", DIM);
+            L.ffn_in_norm  = &store.req_1d(dp + "ffn_in_norm", DIM);
+            L.ffn_out_norm = &store.req_1d(dp + "ffn_out_norm", DIM);
             if (L.is_attn) {
-                L.qkv    = &store.req(dp + "attn.qkv.w");
-                L.g      = &store.req(dp + "attn.g.w");
-                L.q_norm = &store.req(dp + "attn.q_norm");
-                L.k_norm = &store.req(dp + "attn.k_norm");
-                L.o      = &store.req(dp + "attn.o.w");
+                L.qkv    = &store.req_2d(dp + "attn.qkv.w", NUM_HEADS * HD + 2 * NUM_KV * HD, DIM, DMASK_LINEAR_F32);
+                L.g      = &store.req_2d(dp + "attn.g.w", NUM_HEADS, DIM, DMASK_LINEAR_F32);
+                L.q_norm = &store.req_1d(dp + "attn.q_norm", HD);
+                L.k_norm = &store.req_1d(dp + "attn.k_norm", HD);
+                L.o      = &store.req_2d(dp + "attn.o.w", DIM, DIM, DMASK_LINEAR_F32);
             } else {
-                L.conv_in  = &store.req(dp + "conv.in.w");
-                L.conv_dw  = &store.req(dp + "conv.dw.w");
-                L.conv_out = &store.req(dp + "conv.out.w");
+                L.conv_in  = &store.req_2d(dp + "conv.in.w", 3 * DIM, DIM, DMASK_LINEAR_F32);
+                L.conv_dw  = &store.req_2d(dp + "conv.dw.w", 7, DIM, DMASK_F32);
+                L.conv_out = &store.req_2d(dp + "conv.out.w", DIM, DIM, DMASK_LINEAR_F32);
             }
-            L.w13 = &store.req(dp + "ffn.w13.w");
-            L.w2  = &store.req(dp + "ffn.w2.w");
+            L.w13 = &store.req_2d(dp + "ffn.w13.w", 2 * FFN_DIM, DIM, DMASK_LINEAR_F32);
+            L.w2  = &store.req_2d(dp + "ffn.w2.w", DIM, FFN_DIM, DMASK_LINEAR_F32);
         }
+        bound = true;
     }
 
     // Decode latent [T_lat, 32] -> mono 24 kHz audio [T_lat * 960] FP32 (raw, pre-limiter!)
     void decode(CpuOpsCtx& ops, const float* lat, int T_lat, std::vector<float>& audio_out) const {
+        if (!bound) throw std::runtime_error("24 kHz LFM Fast-Decoder not present in loaded .ilfm codec");
         if (T_lat <= 0) { audio_out.clear(); return; }
         const int T = T_lat * UPSAMPLE;
 
-        std::vector<float> x_lat((size_t)T_lat * DIM);
-        ops.linear(lat, *in_w, in_b, x_lat.data(), T_lat, 0.0f);
+        float* x_lat = ws_x_lat.ensure((size_t)T_lat * DIM);
+        ops.linear(lat, *in_w, in_b, x_lat, T_lat, 0.0f);
 
         // Repeat x3 along time
-        std::vector<float> x((size_t)T * DIM);
+        float* x = ws_x.ensure((size_t)T * DIM);
         for (int t = 0; t < T_lat; ++t) {
-            const float* src = x_lat.data() + (size_t)t * DIM;
-            std::memcpy(x.data() + (size_t)(t * 3 + 0) * DIM, src, DIM * sizeof(float));
-            std::memcpy(x.data() + (size_t)(t * 3 + 1) * DIM, src, DIM * sizeof(float));
-            std::memcpy(x.data() + (size_t)(t * 3 + 2) * DIM, src, DIM * sizeof(float));
+            const float* src = x_lat + (size_t)t * DIM;
+            std::memcpy(x + (size_t)(t * 3 + 0) * DIM, src, DIM * sizeof(float));
+            std::memcpy(x + (size_t)(t * 3 + 1) * DIM, src, DIM * sizeof(float));
+            std::memcpy(x + (size_t)(t * 3 + 2) * DIM, src, DIM * sizeof(float));
         }
 
-        // Precompute split-half RoPE table for WindowAttention (theta=1e6, hd=32 -> 16 freqs)
-        std::vector<float> rope_cos((size_t)T * 16), rope_sin((size_t)T * 16);
-        for (int t = 0; t < T; ++t) {
-            for (int d = 0; d < 16; ++d) {
-                double f = 1.0 / std::pow(1000000.0, (double)(2 * d) / 32.0);
-                rope_cos[(size_t)t * 16 + d] = (float)std::cos((double)t * f);
-                rope_sin[(size_t)t * 16 + d] = (float)std::sin((double)t * f);
-            }
-        }
+        ensure_rope(T);
+        const float* rope_cos = ws_rope_cos.data();
+        const float* rope_sin = ws_rope_sin.data();
 
-        std::vector<float> h((size_t)T * DIM);
-        std::vector<float> op_out((size_t)T * DIM);
-        std::vector<float> bch((size_t)T * (3 * DIM));
-        std::vector<float> bh((size_t)T * DIM);
-        std::vector<float> cv((size_t)T * DIM);
-        std::vector<float> qkv((size_t)T * (NUM_HEADS * HD + 2 * NUM_KV * HD)); // [T, 384]
-        std::vector<float> g_buf((size_t)T * NUM_HEADS);
-        std::vector<float> Q((size_t)NUM_HEADS * T * HD);
-        std::vector<float> K((size_t)NUM_KV    * T * HD);
-        std::vector<float> V((size_t)NUM_KV    * T * HD);
-        std::vector<float> attn((size_t)T * DIM);
-        std::vector<float> m13((size_t)T * (2 * FFN_DIM));
-        std::vector<float> swi((size_t)T * FFN_DIM);
+        float* h      = ws_h.ensure((size_t)T * DIM);
+        float* op_out = ws_op_out.ensure((size_t)T * DIM);
+        float* bch    = ws_bch.ensure((size_t)T * (3 * DIM));
+        float* bh     = ws_bh.ensure((size_t)T * DIM);
+        float* cv     = ws_cv.ensure((size_t)T * DIM);
+        float* qkv    = ws_qkv.ensure((size_t)T * (NUM_HEADS * HD + 2 * NUM_KV * HD)); // [T, 384]
+        float* g_buf  = ws_g_buf.ensure((size_t)T * NUM_HEADS);
+        float* Q      = ws_Q.ensure((size_t)NUM_HEADS * T * HD);
+        float* K      = ws_K.ensure((size_t)NUM_KV    * T * HD);
+        float* V      = ws_V.ensure((size_t)NUM_KV    * T * HD);
+        float* attn   = ws_attn.ensure((size_t)T * DIM);
+        float* m13    = ws_m13.ensure((size_t)T * (2 * FFN_DIM));
+        float* swi    = ws_swi.ensure((size_t)T * FFN_DIM);
 
         auto add_post_norm = [&](const float* src, const float* nw, float* dst) {
             ops.K->lfm_add_post_norm(ops.pool, src, nw, dst, T, DIM);
@@ -276,21 +304,21 @@ struct LfmFastDecoderCpu {
 
         for (int i = 0; i < NUM_LAYERS; ++i) {
             const auto& L = layers[i];
-            ops.rmsnorm_rows(x.data(), L.op_in_norm->f32(), h.data(), T, DIM, 1e-5f);
+            ops.rmsnorm_rows(x, L.op_in_norm->f32(), h, T, DIM, 1e-5f);
 
             if (L.is_attn) {
-                ops.linear(h.data(), *L.qkv, nullptr, qkv.data(), T, 0.0f);
-                ops.linear(h.data(), *L.g,   nullptr, g_buf.data(), T, 0.0f);
+                ops.linear(h, *L.qkv, nullptr, qkv, T, 0.0f);
+                ops.linear(h, *L.g,   nullptr, g_buf, T, 0.0f);
 
                 const float* qnw = L.q_norm->f32();
                 const float* knw = L.k_norm->f32();
                 ops.pool.parallel_for(T, [&](int, int t0, int t1) {
                     for (int t = t0; t < t1; ++t) {
-                        const float* row = qkv.data() + (size_t)t * 384;
-                        const float* cs = rope_cos.data() + (size_t)t * 16;
-                        const float* sn = rope_sin.data() + (size_t)t * 16;
+                        const float* row = qkv + (size_t)t * 384;
+                        const float* cs = rope_cos + (size_t)t * 16;
+                        const float* sn = rope_sin + (size_t)t * 16;
                         for (int hh = 0; hh < NUM_HEADS; ++hh) {
-                            float* dq = Q.data() + ((size_t)hh * T + t) * HD;
+                            float* dq = Q + ((size_t)hh * T + t) * HD;
                             ops.rmsnorm_row(row + hh * HD, qnw, dq, HD, 1e-5f);
                             for (int d = 0; d < 16; ++d) {
                                 float a = dq[d], b = dq[d + 16];
@@ -299,8 +327,8 @@ struct LfmFastDecoderCpu {
                             }
                         }
                         for (int hk = 0; hk < NUM_KV; ++hk) {
-                            float* dk = K.data() + ((size_t)hk * T + t) * HD;
-                            float* dv = V.data() + ((size_t)hk * T + t) * HD;
+                            float* dk = K + ((size_t)hk * T + t) * HD;
+                            float* dv = V + ((size_t)hk * T + t) * HD;
                             ops.rmsnorm_row(row + 256 + hk * HD, knw, dk, HD, 1e-5f);
                             std::memcpy(dv, row + 320 + hk * HD, HD * sizeof(float));
                             for (int d = 0; d < 16; ++d) {
@@ -312,14 +340,13 @@ struct LfmFastDecoderCpu {
                     }
                 });
 
-                ops.sdpa_f32(Q.data(), K.data(), V.data(), attn.data(),
-                             T, T, NUM_HEADS, NUM_KV, HD, WINDOW);
+                ops.sdpa_f32(Q, K, V, attn, T, T, NUM_HEADS, NUM_KV, HD, WINDOW);
 
                 // Per-head sigmoid gate multiply (portable FP32)
                 ops.pool.parallel_for(T, [&](int, int t0, int t1) {
                     for (int t = t0; t < t1; ++t) {
-                        const float* gt = g_buf.data() + (size_t)t * NUM_HEADS;
-                        float* ar = attn.data() + (size_t)t * DIM;
+                        const float* gt = g_buf + (size_t)t * NUM_HEADS;
+                        float* ar = attn + (size_t)t * DIM;
                         for (int hh = 0; hh < NUM_HEADS; ++hh) {
                             float sig = 1.0f / (1.0f + std::exp(-gt[hh]));
                             float* ah = ar + hh * HD;
@@ -328,35 +355,35 @@ struct LfmFastDecoderCpu {
                     }
                 });
 
-                ops.linear(attn.data(), *L.o, nullptr, op_out.data(), T, 0.0f);
+                ops.linear(attn, *L.o, nullptr, op_out, T, 0.0f);
             } else {
                 // ShortConv: b, c, h = chunk(in_proj(h), 3) -> out_proj(c * dwconv7(b * h))
-                ops.linear(h.data(), *L.conv_in, nullptr, bch.data(), T, 0.0f);
-                ops.K->lfm_shortconv_dw7(ops.pool, bch.data(), L.conv_dw->f32(), bh.data(), cv.data(), T, DIM);
-                ops.linear(cv.data(), *L.conv_out, nullptr, op_out.data(), T, 0.0f);
+                ops.linear(h, *L.conv_in, nullptr, bch, T, 0.0f);
+                ops.K->lfm_shortconv_dw7(ops.pool, bch, L.conv_dw->f32(), bh, cv, T, DIM);
+                ops.linear(cv, *L.conv_out, nullptr, op_out, T, 0.0f);
             }
 
-            add_post_norm(op_out.data(), L.op_out_norm->f32(), x.data());
+            add_post_norm(op_out, L.op_out_norm->f32(), x);
 
             // Sandwich FFN
-            ops.rmsnorm_rows(x.data(), L.ffn_in_norm->f32(), h.data(), T, DIM, 1e-5f);
-            ops.linear(h.data(), *L.w13, nullptr, m13.data(), T, 0.0f);
-            ops.swiglu_fused_rows(m13.data(), swi.data(), T, FFN_DIM);
-            ops.linear(swi.data(), *L.w2, nullptr, op_out.data(), T, 0.0f);
-            add_post_norm(op_out.data(), L.ffn_out_norm->f32(), x.data());
+            ops.rmsnorm_rows(x, L.ffn_in_norm->f32(), h, T, DIM, 1e-5f);
+            ops.linear(h, *L.w13, nullptr, m13, T, 0.0f);
+            ops.swiglu_fused_rows(m13, swi, T, FFN_DIM);
+            ops.linear(swi, *L.w2, nullptr, op_out, T, 0.0f);
+            add_post_norm(op_out, L.ffn_out_norm->f32(), x);
         }
 
         // Final norm + head -> [T, 1282] (641 log_mag + 641 phase)
-        ops.rmsnorm_rows(x.data(), norm_w->f32(), h.data(), T, DIM, 1e-5f);
-        std::vector<float> head_out((size_t)T * (N_FFT + 2));
-        ops.linear(h.data(), *head_w, head_b, head_out.data(), T, 0.0f);
+        ops.rmsnorm_rows(x, norm_w->f32(), h, T, DIM, 1e-5f);
+        float* head_out = ws_head_out.ensure((size_t)T * (N_FFT + 2));
+        ops.linear(h, *head_w, head_b, head_out, T, 0.0f);
 
         // Parallel 1280-pt irfft * hann per STFT frame!
-        std::vector<float> frames((size_t)T * N_FFT);
+        float* frames = ws_frames.ensure((size_t)T * N_FFT);
         ops.pool.parallel_for(T, [&](int, int t0, int t1) {
             float re[641], im[641];
             for (int t = t0; t < t1; ++t) {
-                const float* lm = head_out.data() + (size_t)t * 1282;
+                const float* lm = head_out + (size_t)t * 1282;
                 const float* ph = lm + 641;
                 for (int b = 0; b < 641; ++b) {
                     float m = std::exp(std::min(lm[b], MAX_LOG_MAG));
@@ -364,16 +391,18 @@ struct LfmFastDecoderCpu {
                     re[b] = m * std::cos(p);
                     im[b] = m * std::sin(p);
                 }
-                fft_plan.irfft_windowed(re, im, frames.data() + (size_t)t * N_FFT);
+                fft_plan.irfft_windowed(re, im, frames + (size_t)t * N_FFT);
             }
         });
 
         // Overlap-add + window-square envelope normalization + trim + output_gain=0.92
         const int full_sz = (T - 1) * HOP + N_FFT;
         const int trim    = (N_FFT - HOP) / 2; // 480
-        std::vector<float> ola((size_t)full_sz, 0.0f);
-        std::vector<float> env((size_t)full_sz, 0.0f);
-        ops.K->lfm_ola_accum(frames.data(), fft_plan.hann_sq, ola.data(), env.data(), T, HOP, N_FFT);
+        float* ola = ws_ola.ensure((size_t)full_sz);
+        float* env = ws_env.ensure((size_t)full_sz);
+        std::memset(ola, 0, (size_t)full_sz * sizeof(float));
+        std::memset(env, 0, (size_t)full_sz * sizeof(float));
+        ops.K->lfm_ola_accum(frames, fft_plan.hann_sq, ola, env, T, HOP, N_FFT);
         const int out_n = full_sz - 2 * trim; // == T * HOP == T_lat * 960
         audio_out.resize((size_t)out_n);
         for (int i = 0; i < out_n; ++i) {
@@ -390,19 +419,56 @@ struct DacvaeEncoderCpu {
     static constexpr int HOP_LENGTH  = 1920;
 
     const IlfmCodecStore* store = nullptr;
-    void bind(const IlfmCodecStore& s) { store = &s; }
+    bool bound = false;
+    mutable AlignedVec<float> ws_col, ws_cur, ws_buf1, ws_buf2, ws_q64;
+
+    void bind(const IlfmCodecStore& s) {
+        store = &s;
+        bound = false;
+        if (!s.find("enc.in_conv.w")) return;
+        const int strides[4] = {2, 8, 10, 12};
+        const int cin[4]     = {64, 128, 256, 512};
+        const int cout[4]    = {128, 256, 512, 1024};
+        (void)s.req_2d("enc.in_conv.w", 64, 7, DMASK_LINEAR_F32);
+        (void)s.req_1d("enc.in_conv.b", 64);
+        for (int bi = 0; bi < 4; ++bi) {
+            std::string bp = "enc.b" + std::to_string(bi);
+            for (int ri = 0; ri < 3; ++ri) {
+                std::string rp = bp + ".r" + std::to_string(ri);
+                (void)s.req_1d(rp + ".s0.a",  (uint32_t)cin[bi]);
+                (void)s.req_1d(rp + ".s0.ia", (uint32_t)cin[bi]);
+                (void)s.req_2d(rp + ".c0.w",  (uint32_t)cin[bi], (uint32_t)(7 * cin[bi]), DMASK_LINEAR_F32);
+                (void)s.req_1d(rp + ".c0.b",  (uint32_t)cin[bi]);
+                (void)s.req_1d(rp + ".s1.a",  (uint32_t)cin[bi]);
+                (void)s.req_1d(rp + ".s1.ia", (uint32_t)cin[bi]);
+                (void)s.req_2d(rp + ".c1.w",  (uint32_t)cin[bi], (uint32_t)cin[bi], DMASK_LINEAR_F32);
+                (void)s.req_1d(rp + ".c1.b",  (uint32_t)cin[bi]);
+            }
+            (void)s.req_1d(bp + ".s_down.a",  (uint32_t)cin[bi]);
+            (void)s.req_1d(bp + ".s_down.ia", (uint32_t)cin[bi]);
+            (void)s.req_2d(bp + ".down.w",    (uint32_t)cout[bi], (uint32_t)(2 * strides[bi] * cin[bi]), DMASK_LINEAR_F32);
+            (void)s.req_1d(bp + ".down.b",    (uint32_t)cout[bi]);
+        }
+        (void)s.req_1d("enc.out_snake.a",  1024);
+        (void)s.req_1d("enc.out_snake.ia", 1024);
+        (void)s.req_2d("enc.out_conv.w",   1024, 3 * 1024, DMASK_LINEAR_F32);
+        (void)s.req_1d("enc.out_conv.b",   1024);
+        (void)s.req_2d("quant.in_proj.w",  64, 1024, DMASK_LINEAR_F32);
+        (void)s.req_1d("quant.in_proj.b",  64);
+        bound = true;
+    }
 
     void run_snake(CpuOpsCtx& ops, const std::string& name, const float* in, float* out, int T, int C) const {
-        const float* a  = store->req(name + ".a").f32();
-        const float* ia = store->req(name + ".ia").f32();
+        const float* a  = store->req_1d(name + ".a",  (uint32_t)C).f32();
+        const float* ia = store->req_1d(name + ".ia", (uint32_t)C).f32();
         ops.snake1d(in, a, ia, out, T, C);
     }
 
     void run_conv1d(CpuOpsCtx& ops, const std::string& name, const float* x, float* y,
                     int T_in, int C_in, int C_out, int K, int stride, int dil, int pad,
                     bool add_res = false) const {
-        const auto& w = store->req(name + ".w");
-        const auto& b = store->req(name + ".b");
+        const auto& w = store->req_2d(name + ".w", (uint32_t)C_out, (uint32_t)(K * C_in), DMASK_LINEAR_F32);
+        const auto& b = store->req_1d(name + ".b", (uint32_t)C_out);
         const int T_out = (T_in + 2 * pad - dil * (K - 1) - 1) / stride + 1;
         const float beta = add_res ? 1.0f : 0.0f;
 
@@ -414,13 +480,13 @@ struct DacvaeEncoderCpu {
         // Strip-tiled Channel-Last im2col: caps scratch < 16 MiB
         const int col_k = K * C_in;
         const int max_strip = std::max(1, (int)((4 * 1024 * 1024) / (size_t)col_k));
-        std::vector<float> col((size_t)std::min(T_out, max_strip) * col_k);
+        float* col = ws_col.ensure((size_t)std::min(T_out, max_strip) * col_k);
 
         for (int t0 = 0; t0 < T_out; t0 += max_strip) {
             int ts = std::min(max_strip, T_out - t0);
             ops.pool.parallel_for(ts, [&](int, int i0, int i1) {
                 for (int i = i0; i < i1; ++i) {
-                    float* dst = col.data() + (size_t)i * col_k;
+                    float* dst = col + (size_t)i * col_k;
                     int out_t = t0 + i;
                     for (int k = 0; k < K; ++k) {
                         int src_t = out_t * stride - pad + k * dil;
@@ -432,7 +498,7 @@ struct DacvaeEncoderCpu {
                     }
                 }
             });
-            ops.linear(col.data(), w, &b, y + (size_t)t0 * C_out, ts, beta);
+            ops.linear(col, w, &b, y + (size_t)t0 * C_out, ts, beta);
         }
     }
 
@@ -447,6 +513,7 @@ struct DacvaeEncoderCpu {
 
     // Encode 48 kHz mono float32 waveform (after LUFS norm!) -> latent [T_lat, 32]
     std::vector<float> encode_48k(CpuOpsCtx& ops, const std::vector<float>& wav_48k, int& out_T_lat) const {
+        if (!bound) throw std::runtime_error("48 kHz DACVAE encoder not present in loaded .ilfm codec");
         if (wav_48k.empty()) { out_T_lat = 0; return {}; }
         size_t n = wav_48k.size();
         size_t rem = n % HOP_LENGTH;
@@ -474,39 +541,39 @@ struct DacvaeEncoderCpu {
             int cf = c1 - c0;
             int c_samp = cf * HOP_LENGTH;
 
-            std::vector<float> cur((size_t)c_samp * 64);
-            std::vector<float> buf1((size_t)c_samp * 64);
-            std::vector<float> buf2((size_t)c_samp * 64);
+            float* cur  = ws_cur.ensure((size_t)c_samp * 64);
+            float* buf1 = ws_buf1.ensure((size_t)c_samp * 64);
+            float* buf2 = ws_buf2.ensure((size_t)c_samp * 64);
 
-            run_conv1d(ops, "enc.in_conv", padded.data() + (size_t)c0 * HOP_LENGTH, cur.data(),
+            run_conv1d(ops, "enc.in_conv", padded.data() + (size_t)c0 * HOP_LENGTH, cur,
                        c_samp, 1, 64, 7, 1, 1, 3);
             int cur_T = c_samp;
 
             for (int bi = 0; bi < 4; ++bi) {
                 std::string bp = "enc.b" + std::to_string(bi);
                 for (int ri = 0; ri < 3; ++ri) {
-                    run_resunit(ops, bp + ".r" + std::to_string(ri), cur.data(), buf1.data(), buf2.data(), cur_T, cin[bi], dils[ri]);
+                    run_resunit(ops, bp + ".r" + std::to_string(ri), ws_cur.data(), buf1, buf2, cur_T, cin[bi], dils[ri]);
                 }
-                run_snake(ops, bp + ".s_down", cur.data(), buf1.data(), cur_T, cin[bi]);
+                run_snake(ops, bp + ".s_down", ws_cur.data(), buf1, cur_T, cin[bi]);
                 int s = strides[bi];
                 int nxt_T = cur_T / s;
-                buf2.resize((size_t)nxt_T * cout[bi]);
-                run_conv1d(ops, bp + ".down", buf1.data(), buf2.data(), cur_T, cin[bi], cout[bi], 2 * s, s, 1, s / 2);
+                buf2 = ws_buf2.ensure((size_t)nxt_T * cout[bi]);
+                run_conv1d(ops, bp + ".down", buf1, buf2, cur_T, cin[bi], cout[bi], 2 * s, s, 1, s / 2);
                 cur_T = nxt_T;
-                cur.swap(buf2);
-                buf1.resize((size_t)cur_T * cout[bi]);
-                buf2.resize((size_t)cur_T * cout[bi]);
+                ws_cur.swap(ws_buf2);
+                buf1 = ws_buf1.ensure((size_t)cur_T * cout[bi]);
+                buf2 = ws_buf2.ensure((size_t)cur_T * cout[bi]);
             }
 
-            run_snake(ops, "enc.out_snake", cur.data(), buf1.data(), cur_T, 1024);
-            run_conv1d(ops, "enc.out_conv", buf1.data(), buf2.data(), cur_T, 1024, 1024, 3, 1, 1, 1);
-            std::vector<float> q64((size_t)cur_T * 64);
-            run_conv1d(ops, "quant.in_proj", buf2.data(), q64.data(), cur_T, 1024, 64, 1, 1, 1, 0);
+            run_snake(ops, "enc.out_snake", ws_cur.data(), buf1, cur_T, 1024);
+            run_conv1d(ops, "enc.out_conv", buf1, buf2, cur_T, 1024, 1024, 3, 1, 1, 1);
+            float* q64 = ws_q64.ensure((size_t)cur_T * 64);
+            run_conv1d(ops, "quant.in_proj", buf2, q64, cur_T, 1024, 64, 1, 1, 1, 0);
 
             int skip = f0 - c0, valid = f1 - f0;
             for (int k = 0; k < valid; ++k) {
                 std::memcpy(lat_out.data() + (size_t)(f0 + k) * 32,
-                            q64.data() + (size_t)(skip + k) * 64, 32 * sizeof(float));
+                            q64 + (size_t)(skip + k) * 64, 32 * sizeof(float));
             }
         }
         return lat_out;
@@ -524,26 +591,59 @@ struct DacvaeDecoder48kCpu {
     static constexpr int HOP_LENGTH  = 1920; // 12 * 10 * 8 * 2
     static constexpr int CHUNK_LAT   = 128;
     static constexpr int PAD_LAT     = 10;
+    static constexpr int RF_PAD      = PAD_LAT;
 
     const IlfmCodecStore* store = nullptr;
     bool bound = false;
+    mutable AlignedVec<float> ws_col, ws_buf_a, ws_cur, ws_buf1, ws_buf2, ws_chunk_wav;
 
     void bind(const IlfmCodecStore& s) {
         store = &s;
-        bound = s.has_dacvae48k();
+        bound = false;
+        if (!s.has_dacvae48k()) return;
+        const int dec_strides[4] = {12, 10, 8, 2};
+        const int dec_cin[4]     = {1536, 768, 384, 192};
+        const int dec_cout[4]    = {768,  384, 192, 96};
+        (void)s.req_2d("quant.out_proj.w", 1024, 32, DMASK_LINEAR_F32);
+        (void)s.req_1d("quant.out_proj.b", 1024);
+        (void)s.req_2d("dac.in_conv.w",    1536, 7 * 1024, DMASK_LINEAR_F32);
+        (void)s.req_1d("dac.in_conv.b",    1536);
+        for (int bi = 0; bi < 4; ++bi) {
+            std::string bp = "dac.b" + std::to_string(bi);
+            (void)s.req_1d(bp + ".s_up.a",  (uint32_t)dec_cin[bi]);
+            (void)s.req_1d(bp + ".s_up.ia", (uint32_t)dec_cin[bi]);
+            (void)s.req_2d(bp + ".up.w",    (uint32_t)(2 * dec_strides[bi] * dec_cout[bi]), (uint32_t)dec_cin[bi], DMASK_LINEAR_F32);
+            (void)s.req_1d(bp + ".up.b",    (uint32_t)dec_cout[bi]);
+            for (int ri = 0; ri < 3; ++ri) {
+                std::string rp = bp + ".r" + std::to_string(ri);
+                (void)s.req_1d(rp + ".s0.a",  (uint32_t)dec_cout[bi]);
+                (void)s.req_1d(rp + ".s0.ia", (uint32_t)dec_cout[bi]);
+                (void)s.req_2d(rp + ".c0.w",  (uint32_t)dec_cout[bi], (uint32_t)(7 * dec_cout[bi]), DMASK_LINEAR_F32);
+                (void)s.req_1d(rp + ".c0.b",  (uint32_t)dec_cout[bi]);
+                (void)s.req_1d(rp + ".s1.a",  (uint32_t)dec_cout[bi]);
+                (void)s.req_1d(rp + ".s1.ia", (uint32_t)dec_cout[bi]);
+                (void)s.req_2d(rp + ".c1.w",  (uint32_t)dec_cout[bi], (uint32_t)dec_cout[bi], DMASK_LINEAR_F32);
+                (void)s.req_1d(rp + ".c1.b",  (uint32_t)dec_cout[bi]);
+            }
+        }
+        (void)s.req_1d("dac.out_snake.a",  96);
+        (void)s.req_1d("dac.out_snake.ia", 96);
+        (void)s.req_2d("dac.out_conv.w",   1, 7 * 96, DMASK_F32);
+        (void)s.req_1d("dac.out_conv.b",   1);
+        bound = true;
     }
 
     void run_snake(CpuOpsCtx& ops, const std::string& name, const float* in, float* out, int T, int C) const {
-        const float* a  = store->req(name + ".a").f32();
-        const float* ia = store->req(name + ".ia").f32();
+        const float* a  = store->req_1d(name + ".a",  (uint32_t)C).f32();
+        const float* ia = store->req_1d(name + ".ia", (uint32_t)C).f32();
         ops.snake1d(in, a, ia, out, T, C);
     }
 
     void run_conv1d(CpuOpsCtx& ops, const std::string& name, const float* x, float* y,
                     int T_in, int C_in, int C_out, int K, int dil, int pad,
                     bool add_res = false) const {
-        const auto& w = store->req(name + ".w");
-        const auto& b = store->req(name + ".b");
+        const auto& w = store->req_2d(name + ".w", (uint32_t)C_out, (uint32_t)(K * C_in), DMASK_LINEAR_F32);
+        const auto& b = store->req_1d(name + ".b", (uint32_t)C_out);
         const float beta = add_res ? 1.0f : 0.0f;
 
         if (K == 1 && pad == 0) {
@@ -553,13 +653,13 @@ struct DacvaeDecoder48kCpu {
 
         const int col_k = K * C_in;
         const int max_strip = std::max(1, (int)((4 * 1024 * 1024) / (size_t)col_k));
-        std::vector<float> col((size_t)std::min(T_in, max_strip) * col_k);
+        float* col = ws_col.ensure((size_t)std::min(T_in, max_strip) * col_k);
 
         for (int t0 = 0; t0 < T_in; t0 += max_strip) {
             int ts = std::min(max_strip, T_in - t0);
             ops.pool.parallel_for(ts, [&](int, int i0, int i1) {
                 for (int i = i0; i < i1; ++i) {
-                    float* dst = col.data() + (size_t)i * col_k;
+                    float* dst = col + (size_t)i * col_k;
                     int out_t = t0 + i;
                     for (int k = 0; k < K; ++k) {
                         int src_t = out_t - pad + k * dil;
@@ -571,32 +671,32 @@ struct DacvaeDecoder48kCpu {
                     }
                 }
             });
-            ops.linear(col.data(), w, &b, y + (size_t)t0 * C_out, ts, beta);
+            ops.linear(col, w, &b, y + (size_t)t0 * C_out, ts, beta);
         }
     }
 
     // Zero-atomic deterministic strip-tiled ConvTranspose1d (K == 2 * stride, pad == stride / 2)
     void run_convtr1d(CpuOpsCtx& ops, const std::string& name, const float* x, float* y,
                       int T_in, int C_in, int C_out, int stride) const {
-        const auto& w = store->req(name + ".w"); // [2*S*C_out, C_in] F32_PACK16
-        const auto& b = store->req(name + ".b"); // [C_out]
-        const float* bp = b.f32();
         const int K = 2 * stride;
         const int M_out = K * C_out;
+        const auto& w = store->req_2d(name + ".w", (uint32_t)M_out, (uint32_t)C_in, DMASK_LINEAR_F32); // [2*S*C_out, C_in]
+        const auto& b = store->req_1d(name + ".b", (uint32_t)C_out); // [C_out]
+        const float* bp = b.f32();
         const int pad = stride >> 1;
 
         const int max_rows = std::max(3, (int)((4 * 1024 * 1024) / (size_t)M_out));
         const int step_in  = std::max(1, max_rows - 2);
-        std::vector<float> col((size_t)std::min(T_in, max_rows) * M_out);
+        float* col = ws_col.ensure((size_t)std::min(T_in, max_rows) * M_out);
 
         for (int s0 = 0; s0 < T_in; s0 += step_in) {
             int s1    = std::min(T_in, s0 + step_in);
             int q_beg = std::max(0, s0 - 1);
             int q_end = std::min(T_in, s1 + 1);
             int n_in  = q_end - q_beg;
-            if ((size_t)n_in * M_out > col.size()) col.resize((size_t)n_in * M_out);
+            col = ws_col.ensure((size_t)n_in * M_out);
 
-            ops.linear(x + (size_t)q_beg * C_in, w, nullptr, col.data(), n_in, 0.0f);
+            ops.linear(x + (size_t)q_beg * C_in, w, nullptr, col, n_in, 0.0f);
 
             int t_out0 = s0 * stride;
             int ts_out = (s1 - s0) * stride;
@@ -607,8 +707,8 @@ struct DacvaeDecoder48kCpu {
                     int q = u / stride;
                     int r = u - q * stride;
                     float* dst = y + (size_t)t_out * C_out;
-                    const float* a = (q < T_in) ? (col.data() + ((size_t)(q - q_beg) * K + r) * C_out) : nullptr;
-                    const float* c = (q > 0)    ? (col.data() + ((size_t)(q - 1 - q_beg) * K + (r + stride)) * C_out) : nullptr;
+                    const float* a = (q < T_in) ? (col + ((size_t)(q - q_beg) * K + r) * C_out) : nullptr;
+                    const float* c = (q > 0)    ? (col + ((size_t)(q - 1 - q_beg) * K + (r + stride)) * C_out) : nullptr;
                     if (a && c) {
                         for (int ch = 0; ch < C_out; ++ch) dst[ch] = bp[ch] + a[ch] + c[ch];
                     } else if (a) {
@@ -634,8 +734,8 @@ struct DacvaeDecoder48kCpu {
 
     // Direct zero-im2col Conv1d(96 -> 1, K=7, pad=3) + Tanh()!
     void run_out_conv_tanh(CpuOpsCtx& ops, const float* x, float* y, int T) const {
-        const float* w = store->req("dac.out_conv.w").f32(); // [7, 96]
-        const float  b = store->req("dac.out_conv.b").f32()[0];
+        const float* w = store->req_2d("dac.out_conv.w", 1, 7 * 96, DMASK_F32).f32(); // [1, 7*96]
+        const float  b = store->req_1d("dac.out_conv.b", 1).f32()[0];
         ops.pool.parallel_for(T, [&](int, int t0, int t1) {
             for (int t = t0; t < t1; ++t) {
                 float acc = b;
@@ -669,39 +769,38 @@ struct DacvaeDecoder48kCpu {
             int c1 = std::min(T_lat, f1 + PAD_LAT);
             int cf = c1 - c0;
 
-            std::vector<float> buf_a((size_t)cf * 1024);
-            std::vector<float> cur((size_t)cf * 1536);
-            run_conv1d(ops, "quant.out_proj", lat + (size_t)c0 * 32, buf_a.data(), cf, 32, 1024, 1, 1, 0);
-            run_conv1d(ops, "dac.in_conv", buf_a.data(), cur.data(), cf, 1024, 1536, 7, 1, 3);
+            float* buf_a = ws_buf_a.ensure((size_t)cf * 1024);
+            float* cur   = ws_cur.ensure((size_t)cf * 1536);
+            run_conv1d(ops, "quant.out_proj", lat + (size_t)c0 * 32, buf_a, cf, 32, 1024, 1, 1, 0);
+            run_conv1d(ops, "dac.in_conv", buf_a, cur, cf, 1024, 1536, 7, 1, 3);
 
             int cur_T = cf;
-            std::vector<float> buf1, buf2;
             for (int bi = 0; bi < 4; ++bi) {
                 std::string bp = "dac.b" + std::to_string(bi);
-                buf1.resize((size_t)cur_T * dec_cin[bi]);
-                run_snake(ops, bp + ".s_up", cur.data(), buf1.data(), cur_T, dec_cin[bi]);
+                float* buf1 = ws_buf1.ensure((size_t)cur_T * dec_cin[bi]);
+                run_snake(ops, bp + ".s_up", ws_cur.data(), buf1, cur_T, dec_cin[bi]);
 
                 int nxt_T = cur_T * dec_strides[bi];
-                buf2.resize((size_t)nxt_T * dec_cout[bi]);
-                run_convtr1d(ops, bp + ".up", buf1.data(), buf2.data(), cur_T, dec_cin[bi], dec_cout[bi], dec_strides[bi]);
+                float* buf2 = ws_buf2.ensure((size_t)nxt_T * dec_cout[bi]);
+                run_convtr1d(ops, bp + ".up", buf1, buf2, cur_T, dec_cin[bi], dec_cout[bi], dec_strides[bi]);
                 cur_T = nxt_T;
-                cur.swap(buf2);
+                ws_cur.swap(ws_buf2);
 
-                buf1.resize((size_t)cur_T * dec_cout[bi]);
-                buf2.resize((size_t)cur_T * dec_cout[bi]);
+                buf1 = ws_buf1.ensure((size_t)cur_T * dec_cout[bi]);
+                buf2 = ws_buf2.ensure((size_t)cur_T * dec_cout[bi]);
                 for (int ri = 0; ri < 3; ++ri) {
-                    run_resunit(ops, bp + ".r" + std::to_string(ri), cur.data(), buf1.data(), buf2.data(), cur_T, dec_cout[bi], dils[ri]);
+                    run_resunit(ops, bp + ".r" + std::to_string(ri), ws_cur.data(), buf1, buf2, cur_T, dec_cout[bi], dils[ri]);
                 }
             }
 
-            buf1.resize((size_t)cur_T * 96);
-            run_snake(ops, "dac.out_snake", cur.data(), buf1.data(), cur_T, 96);
-            std::vector<float> chunk_wav((size_t)cur_T);
-            run_out_conv_tanh(ops, buf1.data(), chunk_wav.data(), cur_T);
+            float* buf1 = ws_buf1.ensure((size_t)cur_T * 96);
+            run_snake(ops, "dac.out_snake", ws_cur.data(), buf1, cur_T, 96);
+            float* chunk_wav = ws_chunk_wav.ensure((size_t)cur_T);
+            run_out_conv_tanh(ops, buf1, chunk_wav, cur_T);
 
             size_t skip_s  = (size_t)(f0 - c0) * HOP_LENGTH;
             size_t valid_s = (size_t)(f1 - f0) * HOP_LENGTH;
-            std::memcpy(audio_out.data() + (size_t)f0 * HOP_LENGTH, chunk_wav.data() + skip_s, valid_s * sizeof(float));
+            std::memcpy(audio_out.data() + (size_t)f0 * HOP_LENGTH, chunk_wav + skip_s, valid_s * sizeof(float));
         }
     }
 };

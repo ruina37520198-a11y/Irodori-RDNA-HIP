@@ -55,7 +55,88 @@ struct CpuTopology {
     int physical_cores = 1;
     int p_cores        = 1;
     bool is_hybrid     = false;
+    std::vector<uint32_t> p_core_cpu_sets;
 };
+
+#ifdef _WIN32
+static inline void detect_hybrid_pcore_cpusets(CpuTopology& topo) {
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    if (!k32) return;
+    using GetCpuSetInfoFn = BOOL (WINAPI*)(PSYSTEM_CPU_SET_INFORMATION, ULONG, PULONG, HANDLE, ULONG);
+    auto fn = reinterpret_cast<GetCpuSetInfoFn>(GetProcAddress(k32, "GetSystemCpuSetInformation"));
+    if (!fn) return;
+    ULONG len = 0;
+    fn(nullptr, 0, &len, GetCurrentProcess(), 0);
+    if (len == 0) return;
+    std::vector<uint8_t> buf(len);
+    if (!fn(reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(buf.data()), len, &len, GetCurrentProcess(), 0)) return;
+    uint8_t max_eff = 0, min_eff = 255;
+    size_t off = 0;
+    while (off + sizeof(DWORD) <= len) {
+        auto* info = reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(buf.data() + off);
+        if (info->Size == 0 || off + info->Size > len) break;
+        if (info->Type == CpuSetInformation) {
+            uint8_t ec = info->CpuSet.EfficiencyClass;
+            if (ec > max_eff) max_eff = ec;
+            if (ec < min_eff) min_eff = ec;
+        }
+        off += info->Size;
+    }
+    if (max_eff > min_eff) {
+        topo.is_hybrid = true;
+        off = 0;
+        while (off + sizeof(DWORD) <= len) {
+            auto* info = reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(buf.data() + off);
+            if (info->Size == 0 || off + info->Size > len) break;
+            if (info->Type == CpuSetInformation && info->CpuSet.EfficiencyClass == max_eff) {
+                topo.p_core_cpu_sets.push_back((uint32_t)info->CpuSet.Id);
+            }
+            off += info->Size;
+        }
+    }
+}
+
+static inline bool apply_perf_thread_policy(const std::vector<uint32_t>& p_core_sets) {
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    if (!k32) return false;
+    HANDLE hth = GetCurrentThread();
+    bool ok = true;
+    // 1. Disable Windows 11 EcoQoS throttling on compute threads (ThreadPowerThrottling == 3)
+    using SetThreadInfoFn = BOOL (WINAPI*)(HANDLE, THREAD_INFORMATION_CLASS, LPVOID, DWORD);
+    auto set_info = reinterpret_cast<SetThreadInfoFn>(GetProcAddress(k32, "SetThreadInformation"));
+    if (set_info) {
+#ifdef THREAD_POWER_THROTTLING_CURRENT_VERSION
+        THREAD_POWER_THROTTLING_STATE pts{};
+        pts.Version     = THREAD_POWER_THROTTLING_CURRENT_VERSION;
+        pts.ControlMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
+        pts.StateMask   = 0;
+        const THREAD_INFORMATION_CLASS tic = ThreadPowerThrottling;
+#else
+        struct IrdPowerThrottle {
+            ULONG Version;
+            ULONG ControlMask;
+            ULONG StateMask;
+        } pts{1u, 1u, 0u};
+        const THREAD_INFORMATION_CLASS tic = static_cast<THREAD_INFORMATION_CLASS>(3);
+#endif
+        if (!set_info(hth, tic, &pts, (DWORD)sizeof(pts))) {
+            ok = false;
+        }
+    }
+    // 2. Bind to P-core CPU sets on hybrid (Intel P+E) CPUs
+    if (!p_core_sets.empty()) {
+        using SetCpuSetsFn = BOOL (WINAPI*)(HANDLE, const ULONG*, ULONG);
+        auto set_sets = reinterpret_cast<SetCpuSetsFn>(GetProcAddress(k32, "SetThreadSelectedCpuSets"));
+        if (set_sets) {
+            static_assert(sizeof(ULONG) == sizeof(uint32_t), "ULONG size mismatch");
+            if (!set_sets(hth, reinterpret_cast<const ULONG*>(p_core_sets.data()), (ULONG)p_core_sets.size())) {
+                ok = false;
+            }
+        }
+    }
+    return ok;
+}
+#endif
 
 inline CpuTopology detect_cpu_topology() {
     CpuTopology topo;
@@ -103,6 +184,7 @@ inline CpuTopology detect_cpu_topology() {
             }
         }
     }
+    detect_hybrid_pcore_cpusets(topo);
 #endif
     return topo;
 }
@@ -270,6 +352,14 @@ public:
         spin_caller_ = full_spin ? 8000  : 2000;
         spin_worker_ = full_spin ? 10000 : 2500;
 
+        p_core_sets_.clear();
+        if (topo.is_hybrid && !topo.p_core_cpu_sets.empty() && target <= (int)topo.p_core_cpu_sets.size()) {
+            p_core_sets_ = topo.p_core_cpu_sets;
+        }
+#ifdef _WIN32
+        apply_perf_thread_policy(p_core_sets_);
+#endif
+
         stop_.store(false, std::memory_order_relaxed);
         gen_.store(0, std::memory_order_relaxed);
         remaining_.store(0, std::memory_order_relaxed);
@@ -385,6 +475,9 @@ private:
     static int& tl_depth() { static thread_local int d = 0; return d; }
 
     void worker_loop(int tid) {
+#ifdef _WIN32
+        apply_perf_thread_policy(p_core_sets_);
+#endif
         uint64_t seen = 0;
         for (;;) {
             uint64_t g = gen_.load(std::memory_order_acquire);
@@ -424,6 +517,7 @@ private:
     std::atomic<int> num_threads_{1};
     int spin_caller_ = 8000;
     int spin_worker_ = 10000;
+    std::vector<uint32_t> p_core_sets_;
     std::vector<std::thread> workers_;
     std::mutex submit_mtx_, mtx_;
     std::condition_variable cv_work_, cv_done_;
@@ -436,8 +530,11 @@ private:
     std::atomic<void*> job_ctx_{nullptr};
 };
 
+// Defined in ird_kernels_scalar.cpp (-march=x86-64) so SIMD TUs throw without STL COMDATs
+[[noreturn]] void throw_bad_alloc_scalar();
+
 // ============================================================================
-// Persistent 64-Byte Aligned Scratch Vector (Cross-Platform)
+// Persistent 64-Byte Aligned Scratch Vector (Cross-Platform, Strongly Exception-Safe)
 // ============================================================================
 template <typename T>
 struct AlignedVec {
@@ -449,23 +546,31 @@ struct AlignedVec {
     ~AlignedVec() { free_buf(); }
     T* ensure(size_t n) {
         if (n > cap) {
-            free_buf();
-            size_t bytes = ((n * sizeof(T) + 63u) & ~size_t(63u));
+            constexpr size_t MAX_SZ = (std::numeric_limits<size_t>::max)();
+            if (n > (MAX_SZ - 63u) / sizeof(T)) throw std::bad_alloc();
+            size_t raw_bytes = n * sizeof(T);
+            size_t bytes = ((raw_bytes + 63u) & ~size_t(63u));
             if (bytes == 0) bytes = 64;
 #ifdef _WIN32
-            ptr = static_cast<T*>(_aligned_malloc(bytes, 64));
+            T* new_ptr = static_cast<T*>(_aligned_malloc(bytes, 64));
 #else
-            ptr = static_cast<T*>(std::aligned_alloc(64, bytes));
+            T* new_ptr = static_cast<T*>(std::aligned_alloc(64, bytes));
 #endif
-            if (!ptr) throw std::bad_alloc();
+            if (!new_ptr) throw std::bad_alloc();
+            free_buf();
+            ptr = new_ptr;
             cap = bytes / sizeof(T);
         }
         return ptr;
     }
     T* data() { return ptr; }
     const T* data() const { return ptr; }
+    void swap(AlignedVec& other) noexcept {
+        std::swap(ptr, other.ptr);
+        std::swap(cap, other.cap);
+    }
 private:
-    void free_buf() {
+    void free_buf() noexcept {
         if (!ptr) return;
 #ifdef _WIN32
         _aligned_free(ptr);
@@ -473,6 +578,7 @@ private:
         std::free(ptr);
 #endif
         ptr = nullptr;
+        cap = 0;
     }
 };
 
@@ -493,14 +599,14 @@ static inline uint16_t f32_to_bf16_rne(float f) {
     return (uint16_t)((u + 0x7FFFu + lsb) >> 16);
 }
 
-inline void silu_inplace(float* x, size_t n) {
+static inline void silu_inplace(float* x, size_t n) {
     for (size_t i = 0; i < n; ++i) {
         float v = x[i];
         x[i] = v / (1.0f + std::exp(-v));
     }
 }
 
-inline void pack_k_head_t16_f32(const float* __restrict__ Kh, float* __restrict__ Kt, int Sk, int HD, float scale) {
+static inline void pack_k_head_t16_f32(const float* __restrict__ Kh, float* __restrict__ Kt, int Sk, int HD, float scale) {
     const int n_kb = (Sk + 15) / 16;
     for (int kb = 0; kb < n_kb; ++kb) {
         int j0 = kb * 16, jn = std::min(16, Sk - j0);
@@ -575,8 +681,15 @@ struct KernelTable {
     void (*geglu_erf_rows)(ThreadPool& pool, const float* wi, float* dst, int M, int FF) = nullptr;
 
     void (*sdpa_f32)(
-        ThreadPool& pool, const float* Q, const float* K, const float* V, float* Out,
-        int Sq, int Sk, int H_q, int H_kv, int HD, int window_half) = nullptr;
+        ThreadPool& pool, const float* Q, const float* K, const float* V,
+        float* Kt_buf, bool k_is_prepacked,
+        float* Out, int Sq, int Sk, int H_q, int H_kv, int HD, int window_half) = nullptr;
+
+    void (*mb_qkv_rope_packk)(
+        ThreadPool& pool,
+        const float* qkv, const float* cos_tab, const float* sin_tab,
+        float* Q, float* Kt_f32, float* V,
+        int S, int HEADS) = nullptr;
 
     void (*dit_qkv_rope_packk)(
         ThreadPool& pool,
@@ -591,7 +704,7 @@ struct KernelTable {
         const float* Kt_ctx_f32, const float* V_ctx,
         const float* qkvg, float* Out, int Sq, int Sk_ctx, int H) = nullptr;
 
-    // DiT fused residual + AdaLN / out_norm helpers
+    // DiT fused residual + AdaLN / out_norm / fused AdaLN+pack_a helpers
     void (*dit_apply_adaln)(
         ThreadPool& pool, const float* src, const float* shift, const float* scale,
         float* dst, int S, int DIM) = nullptr;
@@ -603,6 +716,23 @@ struct KernelTable {
     void (*dit_fused_res_out_norm)(
         ThreadPool& pool, float* x, const float* sub, const float* gate,
         const float* nw, float* h, int S, int DIM) = nullptr;
+
+    void (*dit_adaln_pack_bf16)(
+        ThreadPool& pool, const float* x, const float* shift, const float* scale,
+        uint32_t* dst_ap, int S, int DIM) = nullptr;
+
+    void (*dit_adaln_pack_g80)(
+        ThreadPool& pool, const float* x, const float* shift, const float* scale,
+        uint32_t* dst_ap, float* dst_scale_g, int S, int DIM, int n_groups) = nullptr;
+
+    void (*dit_res_adaln_pack_bf16)(
+        ThreadPool& pool, float* x, const float* sub, const float* gate,
+        const float* shift, const float* scale, uint32_t* dst_ap, int S, int DIM) = nullptr;
+
+    void (*dit_res_adaln_pack_g80)(
+        ThreadPool& pool, float* x, const float* sub, const float* gate,
+        const float* shift, const float* scale, uint32_t* dst_ap, float* dst_scale_g,
+        int S, int DIM, int n_groups) = nullptr;
 
     // LFM Fast-Decoder hot loops (100% FP32!)
     void (*lfm_add_post_norm)(
@@ -682,6 +812,16 @@ struct CpuOpsCtx {
         K->layernorm_nobias_row(x, w, y, D, eps);
     }
 
+    inline void layernorm_nobias_rows(const float* X, const float* w, float* Y, int M, int D, float eps = 1e-5f) {
+        if (M >= 16) {
+            pool.parallel_for(M, [&](int, int m0, int m1) {
+                for (int m = m0; m < m1; ++m) K->layernorm_nobias_row(X + (size_t)m * D, w, Y + (size_t)m * D, D, eps);
+            });
+        } else {
+            for (int m = 0; m < M; ++m) K->layernorm_nobias_row(X + (size_t)m * D, w, Y + (size_t)m * D, D, eps);
+        }
+    }
+
     inline void swiglu_fused_rows(const float* w13, float* dst, int M, int FF) {
         K->swiglu_fused_rows(pool, w13, dst, M, FF);
     }
@@ -692,7 +832,20 @@ struct CpuOpsCtx {
 
     inline void sdpa_f32(const float* Q, const float* Kc, const float* V, float* Out,
                          int Sq, int Sk, int H_q, int H_kv, int HD, int window_half = 0) {
-        K->sdpa_f32(pool, Q, Kc, V, Out, Sq, Sk, H_q, H_kv, HD, window_half);
+        const int n_kb = (Sk + 15) / 16;
+        float* Kt = kt_scratch.ensure((size_t)H_kv * std::max(1, n_kb) * HD * 16);
+        K->sdpa_f32(pool, Q, Kc, V, Kt, false, Out, Sq, Sk, H_q, H_kv, HD, window_half);
+    }
+
+    inline void sdpa_f32_prepacked_k(const float* Q, float* Kt_prepacked, const float* V, float* Out,
+                                     int Sq, int Sk, int H_q, int H_kv, int HD, int window_half = 0) {
+        K->sdpa_f32(pool, Q, nullptr, V, Kt_prepacked, true, Out, Sq, Sk, H_q, H_kv, HD, window_half);
+    }
+
+    inline void mb_qkv_rope_packk(
+            const float* qkv, const float* cos_tab, const float* sin_tab,
+            float* Q, float* Kt_f32, float* V, int S, int HEADS) {
+        K->mb_qkv_rope_packk(pool, qkv, cos_tab, sin_tab, Q, Kt_f32, V, S, HEADS);
     }
 
     inline void dit_qkv_rope_packk(
@@ -715,8 +868,17 @@ struct CpuOpsCtx {
 
     void linear(const float* X, const CpuTensor& W, const CpuTensor* bias_t,
                 float* Y, int M, float beta = 0.0f) {
+        if (M <= 0) return;
+        if (W.ndim != 2 || W.rows() <= 0 || W.cols() <= 0) {
+            throw std::runtime_error("Invalid linear weight tensor shape: " + W.name);
+        }
         const int N = W.rows();
         const int Kdim = W.cols();
+        if (bias_t) {
+            if (bias_t->dtype != DTYPE_F32 || bias_t->ndim != 1 || bias_t->rows() != N) {
+                throw std::runtime_error("Invalid linear bias tensor: " + bias_t->name);
+            }
+        }
         const float* bias = bias_t ? bias_t->f32() : nullptr;
         const int nt = pool.size();
         const int M_blocks = (M + 7) / 8;
@@ -829,7 +991,7 @@ struct CpuOpsCtx {
                     }
                 });
             }
-        } else {
+        } else if (W.dtype == DTYPE_F32) {
             if ((int64_t)M * N * Kdim >= 131072 && N >= nt * 4) {
                 pool.parallel_for(N, [&](int, int n0, int n1) {
                     K->gemm_f32_raw_rows(X, W.f32(), bias, Y, M, N, Kdim, n0, n1, beta);
@@ -837,11 +999,17 @@ struct CpuOpsCtx {
             } else {
                 K->gemm_f32_raw_rows(X, W.f32(), bias, Y, M, N, Kdim, 0, N, beta);
             }
+        } else {
+            throw std::runtime_error("Unsupported linear weight dtype: " + W.name);
         }
     }
 
     // Zero-m13 Fused W13 + SwiGLU: X [M, K] -> Swi [M, FF] directly!
     void linear_w13_swiglu(const float* X, const CpuTensor& W13, float* Swi, int M) {
+        if (M <= 0) return;
+        if (W13.ndim != 2 || W13.rows() < 2 || (W13.rows() % 2) != 0 || W13.cols() <= 0) {
+            throw std::runtime_error("Invalid W13 weight tensor shape: " + W13.name);
+        }
         const int FF = W13.rows() / 2;
         const int Kdim = W13.cols();
         const int M_blocks = (M + 7) / 8;
@@ -903,6 +1071,138 @@ struct CpuOpsCtx {
             std::vector<float> tmp((size_t)M * (2 * FF));
             linear(X, W13, nullptr, tmp.data(), M, 0.0f);
             swiglu_fused_rows(tmp.data(), Swi, M, FF);
+        }
+    }
+    // Fused AdaLN + pack_a into persistent a_pack32 / a_scale (eliminates h DRAM round-trip + barrier!)
+    bool dit_adaln_and_pack(
+            const float* x, const float* shift, const float* scale,
+            const CpuTensor& next_w, int S, int DIM) {
+        const int M_blocks = (S + 7) / 8;
+        if (next_w.dtype == DTYPE_BF16_PACK && next_w.cols() == DIM) {
+            const int K_pairs = (DIM + 1) >> 1;
+            uint32_t* ap = a_pack32.ensure((size_t)M_blocks * K_pairs * 8);
+            K->dit_adaln_pack_bf16(pool, x, shift, scale, ap, S, DIM);
+            return true;
+        }
+        if (next_w.dtype == DTYPE_I8_G80_PACK && next_w.cols() == DIM) {
+            const int n_groups = next_w.i8_g80_ngroups();
+            const int K_quads = n_groups * 20;
+            uint32_t* ap = a_pack32.ensure((size_t)M_blocks * K_quads * 8);
+            float*    as = a_scale.ensure((size_t)M_blocks * 8 * n_groups);
+            K->dit_adaln_pack_g80(pool, x, shift, scale, ap, as, S, DIM, n_groups);
+            return true;
+        }
+        return false;
+    }
+
+    bool dit_res_adaln_and_pack(
+            float* x, const float* sub, const float* gate,
+            const float* shift, const float* scale,
+            const CpuTensor& next_w, int S, int DIM) {
+        const int M_blocks = (S + 7) / 8;
+        if (next_w.dtype == DTYPE_BF16_PACK && next_w.cols() == DIM) {
+            const int K_pairs = (DIM + 1) >> 1;
+            uint32_t* ap = a_pack32.ensure((size_t)M_blocks * K_pairs * 8);
+            K->dit_res_adaln_pack_bf16(pool, x, sub, gate, shift, scale, ap, S, DIM);
+            return true;
+        }
+        if (next_w.dtype == DTYPE_I8_G80_PACK && next_w.cols() == DIM) {
+            const int n_groups = next_w.i8_g80_ngroups();
+            const int K_quads = n_groups * 20;
+            uint32_t* ap = a_pack32.ensure((size_t)M_blocks * K_quads * 8);
+            float*    as = a_scale.ensure((size_t)M_blocks * 8 * n_groups);
+            K->dit_res_adaln_pack_g80(pool, x, sub, gate, shift, scale, ap, as, S, DIM, n_groups);
+            return true;
+        }
+        return false;
+    }
+
+    // Consume already-packed a_pack32 / a_scale from dit_*_and_pack() (ZERO re-packing!)
+    void linear_prepacked(const CpuTensor& W, const CpuTensor* bias_t, float* Y, int M, float beta = 0.0f) {
+        if (M <= 0) return;
+        if (W.ndim != 2 || W.rows() <= 0 || W.cols() <= 0) {
+            throw std::runtime_error("Invalid prepacked weight tensor shape: " + W.name);
+        }
+        const int N = W.rows();
+        const int Kdim = W.cols();
+        if (bias_t) {
+            if (bias_t->dtype != DTYPE_F32 || bias_t->ndim != 1 || bias_t->rows() != N) {
+                throw std::runtime_error("Invalid prepacked bias tensor: " + bias_t->name);
+            }
+        }
+        const float* bias = bias_t ? bias_t->f32() : nullptr;
+        const int nt = pool.size();
+        const int M_blocks = (M + 7) / 8;
+        const int n_strips = (N + 15) / 16;
+        const int n_tiles48 = (n_strips + 2) / 3;
+
+        if (W.dtype == DTYPE_BF16_PACK) {
+            const int K_pairs = (Kdim + 1) >> 1;
+            const uint32_t* ap = a_pack32.data();
+            if (n_tiles48 >= nt * 2 || M_blocks < 4) {
+                pool.parallel_for(n_tiles48, [&](int, int t0, int t1) {
+                    K->gemm_bf16_pack16(ap, W.bf16(), bias, Y, M, N, K_pairs, 0, M_blocks, t0 * 3, std::min(n_strips, t1 * 3), beta);
+                });
+            } else {
+                int m_chunks = std::max(1, std::min(M_blocks, (nt * 2 + n_tiles48 - 1) / std::max(1, n_tiles48)));
+                pool.parallel_for(m_chunks * n_tiles48, [&](int, int i0, int i1) {
+                    for (int idx = i0; idx < i1; ++idx) {
+                        int mc = idx / n_tiles48, ti = idx % n_tiles48;
+                        int mb0 = (mc * M_blocks) / m_chunks, mb1 = ((mc + 1) * M_blocks) / m_chunks;
+                        K->gemm_bf16_pack16(ap, W.bf16(), bias, Y, M, N, K_pairs, mb0, mb1, ti * 3, std::min(n_strips, ti * 3 + 3), beta);
+                    }
+                });
+            }
+        } else if (W.dtype == DTYPE_I8_G80_PACK) {
+            const int n_groups = W.i8_g80_ngroups();
+            const uint32_t* ap = a_pack32.data();
+            const float*    as = a_scale.data();
+            const float*    ws = W.i8_g80_scales();
+            const int32_t*  wr = W.i8_g80_rowsums();
+            if (n_tiles48 >= nt * 2 || M_blocks < 4) {
+                pool.parallel_for(n_tiles48, [&](int, int t0, int t1) {
+                    K->gemm_i8_g80_pack16(ap, as, W.i8(), ws, wr, bias, Y, M, N, n_groups, 0, M_blocks, t0 * 3, std::min(n_strips, t1 * 3), beta);
+                });
+            } else {
+                int m_chunks = std::max(1, std::min(M_blocks, (nt * 2 + n_tiles48 - 1) / std::max(1, n_tiles48)));
+                pool.parallel_for(m_chunks * n_tiles48, [&](int, int i0, int i1) {
+                    for (int idx = i0; idx < i1; ++idx) {
+                        int mc = idx / n_tiles48, ti = idx % n_tiles48;
+                        int mb0 = (mc * M_blocks) / m_chunks, mb1 = ((mc + 1) * M_blocks) / m_chunks;
+                        K->gemm_i8_g80_pack16(ap, as, W.i8(), ws, wr, bias, Y, M, N, n_groups, mb0, mb1, ti * 3, std::min(n_strips, ti * 3 + 3), beta);
+                    }
+                });
+            }
+        } else {
+            throw std::runtime_error("Unsupported prepacked linear weight dtype: " + W.name);
+        }
+    }
+
+    void linear_w13_swiglu_prepacked(const CpuTensor& W13, float* Swi, int M) {
+        if (M <= 0) return;
+        if (W13.ndim != 2 || W13.rows() < 2 || (W13.rows() % 2) != 0 || W13.cols() <= 0) {
+            throw std::runtime_error("Invalid prepacked W13 tensor shape: " + W13.name);
+        }
+        const int FF = W13.rows() / 2;
+        const int Kdim = W13.cols();
+        const int n_ff_strips = FF / 16;
+        if (W13.dtype == DTYPE_BF16_PACK && (FF % 16) == 0) {
+            const int K_pairs = (Kdim + 1) >> 1;
+            const uint32_t* ap = a_pack32.data();
+            pool.parallel_for(n_ff_strips, [&](int, int s0, int s1) {
+                K->gemm_bf16_w13_swiglu(ap, W13.bf16(), Swi, M, FF, K_pairs, s0, s1);
+            });
+        } else if (W13.dtype == DTYPE_I8_G80_PACK && (FF % 16) == 0) {
+            const int n_groups = W13.i8_g80_ngroups();
+            const uint32_t* ap = a_pack32.data();
+            const float*    as = a_scale.data();
+            const float*    ws = W13.i8_g80_scales();
+            const int32_t*  wr = W13.i8_g80_rowsums();
+            pool.parallel_for(n_ff_strips, [&](int, int s0, int s1) {
+                K->gemm_i8_g80_w13_swiglu(ap, as, W13.i8(), ws, wr, Swi, M, FF, n_groups, s0, s1);
+            });
+        } else {
+            throw std::runtime_error("Unsupported prepacked W13 weight dtype/shape: " + W13.name);
         }
     }
 };

@@ -12,6 +12,44 @@
 namespace ird_cpu {
 namespace {
 
+// TU-private 64B-aligned scratch RAII buffer (internal linkage: ZERO STL COMDAT leakage!)
+struct LocalF32Buf {
+    float* ptr = nullptr;
+    size_t cap = 0;
+    LocalF32Buf() = default;
+    LocalF32Buf(const LocalF32Buf&) = delete;
+    LocalF32Buf& operator=(const LocalF32Buf&) = delete;
+    ~LocalF32Buf() { free_buf(); }
+    float* alloc(size_t n) {
+        if (n <= cap && ptr) return ptr;
+        constexpr size_t MAX_SZ = (std::numeric_limits<size_t>::max)();
+        if (n > (MAX_SZ - 63u) / sizeof(float)) throw_bad_alloc_scalar();
+        size_t bytes = ((n * sizeof(float) + 63u) & ~size_t(63u));
+        if (bytes == 0) bytes = 64;
+#ifdef _WIN32
+        float* np = static_cast<float*>(_aligned_malloc(bytes, 64));
+#else
+        float* np = static_cast<float*>(std::aligned_alloc(64, bytes));
+#endif
+        if (!np) throw_bad_alloc_scalar();
+        free_buf();
+        ptr = np;
+        cap = bytes / sizeof(float);
+        return ptr;
+    }
+private:
+    void free_buf() noexcept {
+        if (!ptr) return;
+#ifdef _WIN32
+        _aligned_free(ptr);
+#else
+        std::free(ptr);
+#endif
+        ptr = nullptr;
+        cap = 0;
+    }
+};
+
 static inline float hsum256_ps(__m256 v) {
     __m128 lo = _mm256_castps256_ps128(v);
     __m128 hi = _mm256_extractf128_ps(v, 1);
@@ -1042,6 +1080,7 @@ static inline void attn_pv_rows_avx2(
 static void sdpa_f32_avx2(
         ThreadPool& pool,
         const float* __restrict__ Q, const float* __restrict__ K, const float* __restrict__ V,
+        float* __restrict__ Kt_buf, bool k_is_prepacked,
         float* __restrict__ Out, int Sq, int Sk, int H_q, int H_kv, int HD, int window_half) {
     const float scale = 1.0f / std::sqrt((float)HD);
     const int gqa_rep = H_q / H_kv;
@@ -1049,19 +1088,20 @@ static void sdpa_f32_avx2(
     const int n_kb    = (Sk + 15) / 16;
     const int Sk_pad  = n_kb * 16;
 
-    static thread_local AlignedVec<float> tl_kt;
-    float* Kt = tl_kt.ensure((size_t)H_kv * n_kb * HD * 16);
-    pool.parallel_for(H_kv, [&](int, int hk0, int hk1) {
-        for (int hk = hk0; hk < hk1; ++hk)
-            pack_k_head_t16_f32(K + (size_t)hk * Sk * HD, Kt + (size_t)hk * n_kb * HD * 16, Sk, HD, scale);
-    });
+    float* Kt = Kt_buf;
+    if (!k_is_prepacked) {
+        pool.parallel_for(H_kv, [&](int, int hk0, int hk1) {
+            for (int hk = hk0; hk < hk1; ++hk)
+                pack_k_head_t16_f32(K + (size_t)hk * Sk * HD, Kt + (size_t)hk * n_kb * HD * 16, Sk, HD, scale);
+        });
+    }
 
     const int Q_TASK  = 24;
     const int n_qtask = (Sq + Q_TASK - 1) / Q_TASK;
     pool.parallel_for(H_q * n_qtask, [&](int, int t0, int t1) {
         alignas(32) float S_stack[4 * 1024];
-        std::vector<float> S_heap;
-        float* S_buf = (Sk_pad <= 1024) ? S_stack : (S_heap.resize((size_t)4 * Sk_pad), S_heap.data());
+        LocalF32Buf S_heap;
+        float* S_buf = (Sk_pad <= 1024) ? S_stack : S_heap.alloc((size_t)4 * Sk_pad);
 
         for (int task = t0; task < t1; ++task) {
             int h = task / n_qtask, qt = task % n_qtask;
@@ -1100,6 +1140,68 @@ static void sdpa_f32_avx2(
     });
 }
 
+static void mb_qkv_rope_packk_avx2(
+        ThreadPool& pool,
+        const float* __restrict__ qkv,
+        const float* __restrict__ cos_tab,
+        const float* __restrict__ sin_tab,
+        float* __restrict__ Q,
+        float* __restrict__ Kt_f32,
+        float* __restrict__ V,
+        int S, int HEADS) {
+    constexpr int HD = 64;
+    const int H_DIM = HEADS * HD;
+    const int n_kb  = (S + 15) / 16;
+    pool.parallel_for(HEADS, [&](int, int h0, int h1) {
+        alignas(32) float k_blk[16][64];
+        const __m256 v_scale = _mm256_set1_ps(0.125f);
+        for (int h = h0; h < h1; ++h) {
+            float* Qh  = Q      + (size_t)h * S * HD;
+            float* Kth = Kt_f32 + (size_t)h * n_kb * HD * 16;
+            float* Vh  = V      + (size_t)h * S * HD;
+            for (int kb = 0; kb < n_kb; ++kb) {
+                const int s0 = kb * 16, jn = std::min(16, S - s0);
+                float* kdst = Kth + (size_t)kb * HD * 16;
+                for (int j = 0; j < jn; ++j) {
+                    const int s = s0 + j;
+                    const float* row = qkv + (size_t)s * (3 * H_DIM);
+                    const float* rq  = row + 0 * H_DIM + h * HD;
+                    const float* rk  = row + 1 * H_DIM + h * HD;
+                    const float* rv  = row + 2 * H_DIM + h * HD;
+                    const float* cs  = cos_tab + (size_t)s * 32;
+                    const float* sn  = sin_tab + (size_t)s * 32;
+                    float* dq = Qh + (size_t)s * HD;
+                    float* dv = Vh + (size_t)s * HD;
+                    float* dk = k_blk[j];
+
+                    for (int d = 0; d < 32; d += 8) {
+                        __m256 cv = _mm256_loadu_ps(cs + d);
+                        __m256 sv = _mm256_loadu_ps(sn + d);
+                        __m256 q0 = _mm256_loadu_ps(rq + d), q1 = _mm256_loadu_ps(rq + d + 32);
+                        _mm256_storeu_ps(dq + d,      _mm256_fnmadd_ps(q1, sv, _mm256_mul_ps(q0, cv)));
+                        _mm256_storeu_ps(dq + d + 32, _mm256_fmadd_ps (q0, sv, _mm256_mul_ps(q1, cv)));
+                        __m256 k0 = _mm256_loadu_ps(rk + d), k1 = _mm256_loadu_ps(rk + d + 32);
+                        _mm256_store_ps(dk + d,      _mm256_mul_ps(_mm256_fnmadd_ps(k1, sv, _mm256_mul_ps(k0, cv)), v_scale));
+                        _mm256_store_ps(dk + d + 32, _mm256_mul_ps(_mm256_fmadd_ps (k0, sv, _mm256_mul_ps(k1, cv)), v_scale));
+                    }
+                    for (int d = 0; d < 64; d += 8) {
+                        _mm256_storeu_ps(dv + d, _mm256_loadu_ps(rv + d));
+                    }
+                }
+                if (jn < 16) {
+                    __m256 vz = _mm256_setzero_ps();
+                    for (int j = jn; j < 16; ++j)
+                        for (int d = 0; d < 64; d += 8) _mm256_store_ps(k_blk[j] + d, vz);
+                }
+                for (int d = 0; d < HD; ++d) {
+                    float* out = kdst + (size_t)d * 16;
+                    for (int j = 0; j < 16; ++j) out[j] = k_blk[j][d];
+                }
+            }
+        }
+    });
+}
+
 static void dit_qkv_rope_packk_avx2(
         ThreadPool& pool,
         const float* __restrict__ qkvg,
@@ -1116,6 +1218,8 @@ static void dit_qkv_rope_packk_avx2(
     const int n_kb_s = (S + 15) / 16;
     pool.parallel_for(HEADS, [&](int, int h0, int h1) {
         alignas(32) float k_blk[16][64];
+        const __m256i idx_lo = _mm256_setr_epi32(0,0,1,1,2,2,3,3);
+        const __m256i idx_hi = _mm256_setr_epi32(4,4,5,5,6,6,7,7);
         for (int hh = h0; hh < h1; ++hh) {
             float* Qh  = Q           + (size_t)hh * S * HD;
             float* Kth = Kt_self_f32 + (size_t)hh * n_kb_s * HD * 16;
@@ -1145,21 +1249,28 @@ static void dit_qkv_rope_packk_avx2(
                     }
                     __m256 qinv = _mm256_set1_ps(1.0f   / std::sqrt(hsum256_ps(qss) * (1.0f / 64.0f) + 1e-5f));
                     __m256 kinv = _mm256_set1_ps(0.125f / std::sqrt(hsum256_ps(kss) * (1.0f / 64.0f) + 1e-5f));
-                    for (int d = 0; d < 64; d += 8) {
-                        _mm256_storeu_ps(dq + d, _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(rq + d), qinv), _mm256_loadu_ps(qnw + d)));
-                        _mm256_store_ps (dk + d, _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(rk + d), kinv), _mm256_loadu_ps(knw + d)));
-                        _mm256_storeu_ps(dv + d, _mm256_loadu_ps(rv + d));
-                    }
-                    if (do_rope) {
-                        const float* cp = rope_cos + (size_t)s * 32;
-                        const float* sp = rope_sin + (size_t)s * 32;
-                        for (int k = 0; k < 32; ++k) {
-                            float c = cp[k], sn = sp[k];
-                            float qa = dq[2*k], qb = dq[2*k+1];
-                            dq[2*k] = qa * c - qb * sn; dq[2*k+1] = qa * sn + qb * c;
-                            float ka = dk[2*k], kbv = dk[2*k+1];
-                            dk[2*k] = ka * c - kbv * sn; dk[2*k+1] = ka * sn + kbv * c;
+                    const float* cp = rope_cos + (size_t)s * 32;
+                    const float* sp = rope_sin + (size_t)s * 32;
+
+                    for (int d = 0; d < 64; d += 16) {
+                        __m256 qa = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(rq + d + 0), qinv), _mm256_loadu_ps(qnw + d + 0));
+                        __m256 qb = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(rq + d + 8), qinv), _mm256_loadu_ps(qnw + d + 8));
+                        __m256 ka = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(rk + d + 0), kinv), _mm256_loadu_ps(knw + d + 0));
+                        __m256 kbv = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(rk + d + 8), kinv), _mm256_loadu_ps(knw + d + 8));
+                        if (do_rope) {
+                            __m256 c8 = _mm256_loadu_ps(cp + (d >> 1));
+                            __m256 s8 = _mm256_loadu_ps(sp + (d >> 1));
+                            __m256 vc0 = _mm256_permutevar8x32_ps(c8, idx_lo), vs0 = _mm256_permutevar8x32_ps(s8, idx_lo);
+                            __m256 vc1 = _mm256_permutevar8x32_ps(c8, idx_hi), vs1 = _mm256_permutevar8x32_ps(s8, idx_hi);
+                            qa  = _mm256_fmaddsub_ps(qa,  vc0, _mm256_mul_ps(_mm256_permute_ps(qa,  0xB1), vs0));
+                            ka  = _mm256_fmaddsub_ps(ka,  vc0, _mm256_mul_ps(_mm256_permute_ps(ka,  0xB1), vs0));
+                            qb  = _mm256_fmaddsub_ps(qb,  vc1, _mm256_mul_ps(_mm256_permute_ps(qb,  0xB1), vs1));
+                            kbv = _mm256_fmaddsub_ps(kbv, vc1, _mm256_mul_ps(_mm256_permute_ps(kbv, 0xB1), vs1));
                         }
+                        _mm256_storeu_ps(dq + d + 0, qa);  _mm256_storeu_ps(dq + d + 8, qb);
+                        _mm256_store_ps (dk + d + 0, ka);  _mm256_store_ps (dk + d + 8, kbv);
+                        _mm256_storeu_ps(dv + d + 0, _mm256_loadu_ps(rv + d + 0));
+                        _mm256_storeu_ps(dv + d + 8, _mm256_loadu_ps(rv + d + 8));
                     }
                 }
                 if (jn < 16) {
@@ -1197,8 +1308,8 @@ static void sdpa_dit_zerocopy_gated_avx2(
     const int n_qtask = (Sq + Q_TASK - 1) / Q_TASK;
     ops.pool.parallel_for(H * n_qtask, [&](int, int t0, int t1) {
         alignas(32) float S_stack[4 * 2048];
-        std::vector<float> S_heap;
-        float* S_buf = (S_stride <= 2048) ? S_stack : (S_heap.resize((size_t)4 * S_stride), S_heap.data());
+        LocalF32Buf S_heap;
+        float* S_buf = (S_stride <= 2048) ? S_stack : S_heap.alloc((size_t)4 * S_stride);
 
         for (int task = t0; task < t1; ++task) {
             int h = task / n_qtask, qt = task % n_qtask;
@@ -1335,16 +1446,251 @@ static void dit_fused_res_out_norm_avx2(
     });
 }
 
-static void lfm_add_post_norm_avx2(
-        ThreadPool& pool, const float* src, const float* nw, float* dst, int T, int DIM) {
-    pool.parallel_for(T, [&](int, int t0, int t1) {
-        alignas(32) float tmp[256];
-        for (int t = t0; t < t1; ++t) {
-            rmsnorm_row_avx2(src + (size_t)t * DIM, nw, tmp, DIM, 1e-5f);
-            float* xr = dst + (size_t)t * DIM;
-            for (int d = 0; d < DIM; d += 8) {
-                _mm256_storeu_ps(xr + d, _mm256_add_ps(_mm256_loadu_ps(xr + d), _mm256_load_ps(tmp + d)));
+template <bool HasRes>
+static void dit_adaln_pack_bf16_impl_avx2(
+        ThreadPool& pool, float* __restrict__ x, const float* __restrict__ sub, const float* __restrict__ gate,
+        const float* __restrict__ shift, const float* __restrict__ scale,
+        uint32_t* __restrict__ dst_ap, int S, int DIM) {
+    const int M_blocks = (S + 7) / 8;
+    const int K_pairs  = (DIM + 1) >> 1;
+    pool.parallel_for(M_blocks, [&](int, int b0, int b1) {
+        const __m256  v_one  = _mm256_set1_ps(1.0f);
+        const __m256i v_i1   = _mm256_set1_epi32(1);
+        const __m256i v_bias = _mm256_set1_epi32(0x7FFF);
+        alignas(32) uint32_t row_tmp[8][8];
+        for (int mb = b0; mb < b1; ++mb) {
+            const int m0 = mb * 8, mr = std::min(8, S - m0);
+            float inv[8] = {};
+            for (int r = 0; r < mr; ++r) {
+                float* xr = x + (size_t)(m0 + r) * DIM;
+                __m256 ss = _mm256_setzero_ps();
+                int d = 0;
+                if constexpr (HasRes) {
+                    const float* sr = sub + (size_t)(m0 + r) * DIM;
+                    for (; d + 7 < DIM; d += 8) {
+                        __m256 v = _mm256_fmadd_ps(_mm256_loadu_ps(gate + d), _mm256_loadu_ps(sr + d), _mm256_loadu_ps(xr + d));
+                        _mm256_storeu_ps(xr + d, v);
+                        ss = _mm256_fmadd_ps(v, v, ss);
+                    }
+                    float ssum = hsum256_ps(ss);
+                    for (; d < DIM; ++d) { float v = xr[d] + gate[d] * sr[d]; xr[d] = v; ssum += v * v; }
+                    inv[r] = 1.0f / std::sqrt(ssum * (1.0f / (float)DIM) + 1e-5f);
+                } else {
+                    for (; d + 7 < DIM; d += 8) {
+                        __m256 v = _mm256_loadu_ps(xr + d);
+                        ss = _mm256_fmadd_ps(v, v, ss);
+                    }
+                    float ssum = hsum256_ps(ss);
+                    for (; d < DIM; ++d) ssum += xr[d] * xr[d];
+                    inv[r] = 1.0f / std::sqrt(ssum * (1.0f / (float)DIM) + 1e-5f);
+                }
             }
+            uint32_t* dst_panel = dst_ap + (size_t)mb * K_pairs * 8;
+            int kp = 0;
+            for (; kp + 7 < K_pairs && (kp * 2 + 15) < DIM; kp += 8) {
+                int k = kp * 2;
+                __m256 sc0 = _mm256_add_ps(v_one, _mm256_loadu_ps(scale + k + 0));
+                __m256 sh0 = _mm256_loadu_ps(shift + k + 0);
+                __m256 sc1 = _mm256_add_ps(v_one, _mm256_loadu_ps(scale + k + 8));
+                __m256 sh1 = _mm256_loadu_ps(shift + k + 8);
+                for (int r = 0; r < mr; ++r) {
+                    const float* xr = x + (size_t)(m0 + r) * DIM + k;
+                    __m256 vinv = _mm256_set1_ps(inv[r]);
+                    __m256i u0 = _mm256_castps_si256(_mm256_fmadd_ps(_mm256_mul_ps(_mm256_loadu_ps(xr + 0), vinv), sc0, sh0));
+                    __m256i u1 = _mm256_castps_si256(_mm256_fmadd_ps(_mm256_mul_ps(_mm256_loadu_ps(xr + 8), vinv), sc1, sh1));
+                    __m256i r0 = _mm256_srli_epi32(_mm256_add_epi32(_mm256_add_epi32(u0, v_bias), _mm256_and_si256(_mm256_srli_epi32(u0, 16), v_i1)), 16);
+                    __m256i r1 = _mm256_srli_epi32(_mm256_add_epi32(_mm256_add_epi32(u1, v_bias), _mm256_and_si256(_mm256_srli_epi32(u1, 16), v_i1)), 16);
+                    _mm256_store_si256(reinterpret_cast<__m256i*>(row_tmp[r]), _mm256_permute4x64_epi64(_mm256_packus_epi32(r0, r1), 0xD8));
+                }
+                for (int r = mr; r < 8; ++r) _mm256_store_si256(reinterpret_cast<__m256i*>(row_tmp[r]), _mm256_setzero_si256());
+                for (int j = 0; j < 8; ++j) {
+                    uint32_t* out = dst_panel + (size_t)(kp + j) * 8;
+                    out[0] = row_tmp[0][j]; out[1] = row_tmp[1][j]; out[2] = row_tmp[2][j]; out[3] = row_tmp[3][j];
+                    out[4] = row_tmp[4][j]; out[5] = row_tmp[5][j]; out[6] = row_tmp[6][j]; out[7] = row_tmp[7][j];
+                }
+            }
+            for (; kp < K_pairs; ++kp) {
+                int k = kp * 2;
+                uint32_t* out = dst_panel + (size_t)kp * 8;
+                for (int r = 0; r < mr; ++r) {
+                    const float* xr = x + (size_t)(m0 + r) * DIM;
+                    uint16_t b0v = (k < DIM)     ? f32_to_bf16_rne((xr[k]     * inv[r]) * (1.0f + scale[k])     + shift[k])     : 0;
+                    uint16_t b1v = (k + 1 < DIM) ? f32_to_bf16_rne((xr[k + 1] * inv[r]) * (1.0f + scale[k + 1]) + shift[k + 1]) : 0;
+                    out[r] = (uint32_t)b0v | ((uint32_t)b1v << 16);
+                }
+                for (int r = mr; r < 8; ++r) out[r] = 0;
+            }
+        }
+    });
+}
+
+template <bool HasRes>
+static void dit_adaln_pack_g80_impl_avx2(
+        ThreadPool& pool, float* __restrict__ x, const float* __restrict__ sub, const float* __restrict__ gate,
+        const float* __restrict__ shift, const float* __restrict__ scale,
+        uint32_t* __restrict__ dst_ap, float* __restrict__ dst_scale_g,
+        int S, int DIM, int n_groups) {
+    const int M_blocks = (S + 7) / 8;
+    const int K_quads  = n_groups * 20;
+    pool.parallel_for(M_blocks, [&](int, int b0, int b1) {
+        const __m256  v_one = _mm256_set1_ps(1.0f);
+        const __m256i v_abs = _mm256_set1_epi32(0x7FFFFFFF);
+        const __m256  v_min = _mm256_set1_ps(-127.0f);
+        const __m256  v_max = _mm256_set1_ps(127.0f);
+        const __m256i v_128 = _mm256_set1_epi32(128);
+        alignas(32) float htmp[80];
+        alignas(32) uint32_t row_tmp[8][20];
+        for (int mb = b0; mb < b1; ++mb) {
+            const int m0 = mb * 8, mr = std::min(8, S - m0);
+            float inv[8] = {};
+            for (int r = 0; r < mr; ++r) {
+                float* xr = x + (size_t)(m0 + r) * DIM;
+                __m256 ss = _mm256_setzero_ps();
+                int d = 0;
+                if constexpr (HasRes) {
+                    const float* sr = sub + (size_t)(m0 + r) * DIM;
+                    for (; d + 7 < DIM; d += 8) {
+                        __m256 v = _mm256_fmadd_ps(_mm256_loadu_ps(gate + d), _mm256_loadu_ps(sr + d), _mm256_loadu_ps(xr + d));
+                        _mm256_storeu_ps(xr + d, v);
+                        ss = _mm256_fmadd_ps(v, v, ss);
+                    }
+                    float ssum = hsum256_ps(ss);
+                    for (; d < DIM; ++d) { float v = xr[d] + gate[d] * sr[d]; xr[d] = v; ssum += v * v; }
+                    inv[r] = 1.0f / std::sqrt(ssum * (1.0f / (float)DIM) + 1e-5f);
+                } else {
+                    for (; d + 7 < DIM; d += 8) {
+                        __m256 v = _mm256_loadu_ps(xr + d);
+                        ss = _mm256_fmadd_ps(v, v, ss);
+                    }
+                    float ssum = hsum256_ps(ss);
+                    for (; d < DIM; ++d) ssum += xr[d] * xr[d];
+                    inv[r] = 1.0f / std::sqrt(ssum * (1.0f / (float)DIM) + 1e-5f);
+                }
+            }
+            uint32_t* dst_panel = dst_ap + (size_t)mb * K_quads * 8;
+            for (int g = 0; g < n_groups; ++g) {
+                const int k_beg = g * 80;
+                const int k_len = std::min(80, DIM - k_beg);
+                if (k_len == 80) {
+                    for (int r = 0; r < mr; ++r) {
+                        const float* src = x + (size_t)(m0 + r) * DIM + k_beg;
+                        __m256 vinv = _mm256_set1_ps(inv[r]);
+                        __m256 vm = _mm256_setzero_ps();
+                        for (int k = 0; k < 80; k += 8) {
+                            __m256 v = _mm256_fmadd_ps(
+                                _mm256_mul_ps(_mm256_loadu_ps(src + k), vinv),
+                                _mm256_add_ps(v_one, _mm256_loadu_ps(scale + k_beg + k)),
+                                _mm256_loadu_ps(shift + k_beg + k));
+                            _mm256_store_ps(htmp + k, v);
+                            vm = _mm256_max_ps(vm, _mm256_castsi256_ps(_mm256_and_si256(_mm256_castps_si256(v), v_abs)));
+                        }
+                        float amax = hmax256_ps(vm);
+                        float sc = std::max(amax, 1e-8f) * (1.0f / 127.0f);
+                        dst_scale_g[(size_t)(m0 + r) * n_groups + g] = sc;
+                        __m256 vis = _mm256_set1_ps(1.0f / sc);
+                        for (int blk = 0; blk < 5; ++blk) {
+                            int k = blk * 16;
+                            __m256i q0 = _mm256_add_epi32(_mm256_cvtps_epi32(_mm256_min_ps(v_max, _mm256_max_ps(v_min, _mm256_mul_ps(_mm256_load_ps(htmp + k + 0), vis)))), v_128);
+                            __m256i q1 = _mm256_add_epi32(_mm256_cvtps_epi32(_mm256_min_ps(v_max, _mm256_max_ps(v_min, _mm256_mul_ps(_mm256_load_ps(htmp + k + 8), vis)))), v_128);
+                            __m256i p16 = _mm256_permute4x64_epi64(_mm256_packus_epi32(q0, q1), 0xD8);
+                            __m128i u8  = _mm_packus_epi16(_mm256_castsi256_si128(p16), _mm256_extracti128_si256(p16, 1));
+                            _mm_store_si128(reinterpret_cast<__m128i*>(row_tmp[r] + blk * 4), u8);
+                        }
+                    }
+                    for (int r = mr; r < 8; ++r) {
+                        dst_scale_g[(size_t)(m0 + r) * n_groups + g] = 0.0f;
+                        for (int qg = 0; qg < 20; ++qg) row_tmp[r][qg] = 0x80808080u;
+                    }
+                    uint32_t* base = dst_panel + (size_t)g * 20 * 8;
+                    for (int qg = 0; qg < 20; ++qg) {
+                        uint32_t* out = base + (size_t)qg * 8;
+                        out[0] = row_tmp[0][qg]; out[1] = row_tmp[1][qg]; out[2] = row_tmp[2][qg]; out[3] = row_tmp[3][qg];
+                        out[4] = row_tmp[4][qg]; out[5] = row_tmp[5][qg]; out[6] = row_tmp[6][qg]; out[7] = row_tmp[7][qg];
+                    }
+                } else {
+                    for (int r = 0; r < mr; ++r) {
+                        const float* src = x + (size_t)(m0 + r) * DIM + k_beg;
+                        float amax = 0.0f;
+                        for (int k = 0; k < k_len; ++k) {
+                            float v = (src[k] * inv[r]) * (1.0f + scale[k_beg + k]) + shift[k_beg + k];
+                            htmp[k] = v;
+                            amax = std::max(amax, std::abs(v));
+                        }
+                        float sc = std::max(amax, 1e-8f) * (1.0f / 127.0f);
+                        dst_scale_g[(size_t)(m0 + r) * n_groups + g] = sc;
+                        float isc = 1.0f / sc;
+                        for (int qg = 0; qg < 20; ++qg) {
+                            uint32_t pack = 0;
+                            for (int b = 0; b < 4; ++b) {
+                                int k = qg * 4 + b;
+                                uint8_t u = 128;
+                                if (k < k_len) {
+                                    int q = (int)std::lrintf(std::max(-127.0f, std::min(127.0f, htmp[k] * isc)));
+                                    u = (uint8_t)(q + 128);
+                                }
+                                pack |= ((uint32_t)u << (b * 8));
+                            }
+                            dst_panel[(size_t)(g * 20 + qg) * 8 + r] = pack;
+                        }
+                    }
+                    for (int r = mr; r < 8; ++r) {
+                        dst_scale_g[(size_t)(m0 + r) * n_groups + g] = 0.0f;
+                        for (int qg = 0; qg < 20; ++qg) dst_panel[(size_t)(g * 20 + qg) * 8 + r] = 0x80808080u;
+                    }
+                }
+            }
+        }
+    });
+}
+
+static void dit_adaln_pack_bf16_avx2(
+        ThreadPool& pool, const float* x, const float* shift, const float* scale,
+        uint32_t* dst_ap, int S, int DIM) {
+    dit_adaln_pack_bf16_impl_avx2<false>(pool, const_cast<float*>(x), nullptr, nullptr, shift, scale, dst_ap, S, DIM);
+}
+
+static void dit_adaln_pack_g80_avx2(
+        ThreadPool& pool, const float* x, const float* shift, const float* scale,
+        uint32_t* dst_ap, float* dst_scale_g, int S, int DIM, int n_groups) {
+    dit_adaln_pack_g80_impl_avx2<false>(pool, const_cast<float*>(x), nullptr, nullptr, shift, scale, dst_ap, dst_scale_g, S, DIM, n_groups);
+}
+
+static void dit_res_adaln_pack_bf16_avx2(
+        ThreadPool& pool, float* x, const float* sub, const float* gate,
+        const float* shift, const float* scale, uint32_t* dst_ap, int S, int DIM) {
+    dit_adaln_pack_bf16_impl_avx2<true>(pool, x, sub, gate, shift, scale, dst_ap, S, DIM);
+}
+
+static void dit_res_adaln_pack_g80_avx2(
+        ThreadPool& pool, float* x, const float* sub, const float* gate,
+        const float* shift, const float* scale, uint32_t* dst_ap, float* dst_scale_g,
+        int S, int DIM, int n_groups) {
+    dit_adaln_pack_g80_impl_avx2<true>(pool, x, sub, gate, shift, scale, dst_ap, dst_scale_g, S, DIM, n_groups);
+}
+
+static void lfm_add_post_norm_avx2(
+        ThreadPool& pool, const float* __restrict__ src, const float* __restrict__ nw,
+        float* __restrict__ dst, int T, int DIM) {
+    pool.parallel_for(T, [&](int, int t0, int t1) {
+        for (int t = t0; t < t1; ++t) {
+            const float* sr = src + (size_t)t * DIM;
+            float*       xr = dst + (size_t)t * DIM;
+            __m256 ss = _mm256_setzero_ps();
+            int d = 0;
+            for (; d + 7 < DIM; d += 8) {
+                __m256 v = _mm256_loadu_ps(sr + d);
+                ss = _mm256_fmadd_ps(v, v, ss);
+            }
+            float s = hsum256_ps(ss);
+            for (; d < DIM; ++d) s += sr[d] * sr[d];
+            float inv = 1.0f / std::sqrt(s / (float)DIM + 1e-5f);
+            __m256 vinv = _mm256_set1_ps(inv);
+            d = 0;
+            for (; d + 7 < DIM; d += 8) {
+                __m256 nrm = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(sr + d), vinv), _mm256_loadu_ps(nw + d));
+                _mm256_storeu_ps(xr + d, _mm256_add_ps(_mm256_loadu_ps(xr + d), nrm));
+            }
+            for (; d < DIM; ++d) xr[d] += sr[d] * inv * nw[d];
         }
     });
 }
@@ -1463,11 +1809,16 @@ const KernelTable* IRD_AVX2_GETTER_NAME() {
         swiglu_fused_rows_avx2,
         geglu_erf_rows_avx2,
         sdpa_f32_avx2,
+        mb_qkv_rope_packk_avx2,
         dit_qkv_rope_packk_avx2,
         sdpa_dit_zerocopy_gated_avx2,
         dit_apply_adaln_avx2,
         dit_fused_res_next_adaln_avx2,
         dit_fused_res_out_norm_avx2,
+        dit_adaln_pack_bf16_avx2,
+        dit_adaln_pack_g80_avx2,
+        dit_res_adaln_pack_bf16_avx2,
+        dit_res_adaln_pack_g80_avx2,
         lfm_add_post_norm_avx2,
         lfm_shortconv_dw7_avx2,
         lfm_ola_accum_avx2,

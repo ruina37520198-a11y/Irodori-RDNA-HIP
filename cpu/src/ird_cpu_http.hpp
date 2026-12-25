@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -177,6 +178,7 @@ struct SpeechRequest {
     std::string voice_caption;
     std::string decoder;        // "" => server default, or "fast24k" | "dacvae48k"
     std::string format = "wav";
+    size_t max_caption_bytes = 0; // max byte length seen across all caption aliases
     int steps = 0;              // 0 => engine default (4)
     uint64_t seed = 0;
     bool has_seed = false;
@@ -332,21 +334,42 @@ inline bool parse_speech_json(const std::string& body, SpeechRequest& req) {
         return p == body.size();
     }
 
+    auto is_json_delim = [&](size_t idx) -> bool {
+        if (idx >= body.size()) return true;
+        char ch = body[idx];
+        return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' ||
+               ch == ',' || ch == '}' || ch == ']';
+    };
+
     auto read_num = [&](double& val) -> bool {
         skip_ws(body, p);
         size_t st = p;
-        while (p < body.size() && (std::isdigit((unsigned char)body[p]) || body[p] == '-' ||
-                                   body[p] == '+' || body[p] == '.' || body[p] == 'e' || body[p] == 'E')) ++p;
-        if (p == st) return false;
+        if (!skip_json_number(body, p) || !is_json_delim(p)) return false;
         std::string tok = body.substr(st, p - st);
-        try {
-            size_t idx = 0;
-            val = std::stod(tok, &idx);
-            return idx == tok.size() && std::isfinite(val);
-        } catch (...) { return false; }
+        errno = 0;
+        char* endp = nullptr;
+        val = std::strtod(tok.c_str(), &endp);
+        return errno != ERANGE && endp == tok.c_str() + tok.size() && std::isfinite(val);
+    };
+
+    auto read_u64 = [&](uint64_t& val) -> bool {
+        skip_ws(body, p);
+        size_t st = p;
+        if (p >= body.size() || !std::isdigit((unsigned char)body[p])) return false;
+        if (body[p] == '0' && p + 1 < body.size() && std::isdigit((unsigned char)body[p + 1])) return false;
+        while (p < body.size() && std::isdigit((unsigned char)body[p])) ++p;
+        if (!is_json_delim(p)) return false;
+        std::string tok = body.substr(st, p - st);
+        errno = 0;
+        char* endp = nullptr;
+        unsigned long long u = std::strtoull(tok.c_str(), &endp, 10);
+        if (errno == ERANGE || endp != tok.c_str() + tok.size()) return false;
+        val = (uint64_t)u;
+        return true;
     };
 
     std::string style_cap, instr_cap;
+    req.max_caption_bytes = 0;
     bool closed = false;
     while (p < body.size()) {
         skip_ws(body, p);
@@ -366,26 +389,29 @@ inline bool parse_speech_json(const std::string& body, SpeechRequest& req) {
             if (!parse_json_string(body, p, req.voice)) return false;
         } else if (key == "style_caption" || key == "style") {
             if (!parse_json_string(body, p, style_cap)) return false;
+            req.max_caption_bytes = std::max(req.max_caption_bytes, style_cap.size());
         } else if (key == "instructions") {
             if (!parse_json_string(body, p, instr_cap)) return false;
+            req.max_caption_bytes = std::max(req.max_caption_bytes, instr_cap.size());
         } else if (key == "voice_caption") {
             if (!parse_json_string(body, p, req.voice_caption)) return false;
+            req.max_caption_bytes = std::max(req.max_caption_bytes, req.voice_caption.size());
         } else if (key == "decoder" || key == "codec") {
             if (!parse_json_string(body, p, req.decoder)) return false;
         } else if (key == "response_format") {
             if (!parse_json_string(body, p, req.format)) return false;
         } else if (key == "speed") {
-            double v; if (!read_num(v)) return false; req.speed = (float)v;
+            double v; if (!read_num(v) || v < 0.0 || v > 100.0) return false; req.speed = (float)v;
         } else if (key == "duration_scale") {
             double v; if (!read_num(v) || v < 0.0 || v > 10.0) return false; req.duration_scale = (float)v;
         } else if (key == "seconds") {
             double v; if (!read_num(v) || v < 0.0 || v > 120.0) return false; req.seconds = (float)v;
         } else if (key == "steps" || key == "num_steps") {
-            double v; if (!read_num(v) || v < 0.0 || v > 64.0 || std::floor(v) != v) return false; req.steps = (int)v;
+            uint64_t u = 0; if (!read_u64(u) || u > 64ull) return false; req.steps = (int)u;
         } else if (key == "seed") {
-            double v; if (!read_num(v) || v < 0.0 || std::floor(v) != v) return false; req.seed = (uint64_t)v; req.has_seed = true;
+            uint64_t u = 0; if (!read_u64(u)) return false; req.seed = u; req.has_seed = true;
         } else if (key == "sample_rate") {
-            double v; if (!read_num(v) || std::floor(v) != v) return false; req.sample_rate = (int)v;
+            uint64_t u = 0; if (!read_u64(u) || u > 384000ull) return false; req.sample_rate = (int)u;
         } else if (key == "trim_tail") {
             if (body.compare(p, 4, "true") == 0) { req.trim_tail = true; p += 4; }
             else if (body.compare(p, 5, "false") == 0) { req.trim_tail = false; p += 5; }
@@ -519,7 +545,9 @@ inline int run_server(
     std::printf("[HTTP] Irodori-CPU API listening on http://%s:%d (non-blocking, 0 VRAM)\n", host.c_str(), port);
     std::fflush(stdout);
 
-    constexpr int MAX_CONNS = 8;
+    constexpr int MAX_SYNTH_CONNS = 8;
+    constexpr int MAX_TOTAL_CONNS = 32;
+    std::atomic<int> active_synth{0};
     struct WorkerSlot {
         std::thread th;
         std::atomic<bool> done{false};
@@ -541,18 +569,19 @@ inline int run_server(
         }
         ~WorkerPoolGuard() { join_all(); }
     } workers;
-    workers.slots.reserve(MAX_CONNS);
+    workers.slots.reserve(MAX_TOTAL_CONNS);
 
-    auto handle_client = [&](ird_sock_t cli, std::atomic<bool>* done_flag) {
+    auto handle_client = [&](ird_sock_t cli, std::atomic<bool>* done_flag) noexcept {
         struct ConnGuard {
             ird_sock_t s;
             std::atomic<bool>* done;
-            ~ConnGuard() {
+            ~ConnGuard() noexcept {
                 ird_close_sock(s);
                 if (done) done->store(true, std::memory_order_release);
             }
         } cg{cli, done_flag};
 
+        try {
         int nodelay = 1;
         setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
         set_sock_timeouts(cli, 10000, 30000);
@@ -636,6 +665,25 @@ inline int run_server(
         } else if (method == "GET" && path == "/v1/models") {
             send_json(cli, 200, "OK", "{\"object\":\"list\",\"data\":[{\"id\":\"irodori-v5-small-mf-cpu\",\"object\":\"model\"}]}");
         } else if (method == "POST" && path == "/v1/audio/speech") {
+            // Acquire 1 of MAX_SYNTH_CONNS synthesis slots ONLY after light endpoints (/healthz, /v1/models, OPTIONS) bypass it!
+            int cur_synth = active_synth.load(std::memory_order_acquire);
+            bool acquired = false;
+            while (cur_synth < MAX_SYNTH_CONNS) {
+                if (active_synth.compare_exchange_weak(cur_synth, cur_synth + 1,
+                                                       std::memory_order_acq_rel, std::memory_order_acquire)) {
+                    acquired = true;
+                    break;
+                }
+            }
+            if (!acquired) {
+                send_json(cli, 503, "Service Unavailable", "{\"error\":{\"message\":\"server_busy\"}}", 2);
+                return;
+            }
+            struct SynthSlotGuard {
+                std::atomic<int>& counter;
+                ~SynthSlotGuard() noexcept { counter.fetch_sub(1, std::memory_order_release); }
+            } ssg{active_synth};
+
             SpeechRequest sr;
             if (!parse_speech_json(body, sr)) {
                 send_json(cli, 400, "Bad Request", "{\"error\":{\"message\":\"invalid_json\"}}");
@@ -655,6 +703,21 @@ inline int run_server(
                 send_json(cli, 400, "Bad Request", "{\"error\":{\"message\":\"input_too_long\"}}");
                 return;
             }
+            constexpr size_t MAX_CAPTION_BYTES = 2048;
+            if (sr.max_caption_bytes > MAX_CAPTION_BYTES ||
+                sr.style.size() > MAX_CAPTION_BYTES ||
+                sr.voice_caption.size() > MAX_CAPTION_BYTES) {
+                send_json(cli, 400, "Bad Request", "{\"error\":{\"message\":\"caption_too_long\"}}");
+                return;
+            }
+            if (sr.voice.size() > 256) {
+                send_json(cli, 400, "Bad Request", "{\"error\":{\"message\":\"unknown_voice\"}}");
+                return;
+            }
+            if (sr.decoder.size() > 64) {
+                send_json(cli, 400, "Bad Request", "{\"error\":{\"message\":\"invalid_request\"}}");
+                return;
+            }
             if (sr.speed < 0.25f || sr.speed > 4.0f) {
                 send_json(cli, 400, "Bad Request", "{\"error\":{\"message\":\"invalid_speed\"}}");
                 return;
@@ -672,6 +735,17 @@ inline int run_server(
         } else {
             send_json(cli, 404, "Not Found", "{\"error\":{\"message\":\"not_found\"}}");
         }
+        } catch (const std::exception&) {
+            try {
+                static constexpr char ERR500[] = "{\"error\":{\"message\":\"internal_error\"}}";
+                send_http(cli, 500, "Internal Server Error", "application/json", ERR500, sizeof(ERR500) - 1, 2);
+            } catch (...) {}
+        } catch (...) {
+            try {
+                static constexpr char ERR500[] = "{\"error\":{\"message\":\"internal_error\"}}";
+                send_http(cli, 500, "Internal Server Error", "application/json", ERR500, sizeof(ERR500) - 1, 2);
+            } catch (...) {}
+        }
     };
 
     while (!g_stop_flag.load()) {
@@ -683,7 +757,7 @@ inline int run_server(
         if (!set_nonblocking(cli)) { ird_close_sock(cli); continue; }
 
         workers.reap_finished();
-        if ((int)workers.slots.size() >= MAX_CONNS) {
+        if ((int)workers.slots.size() >= MAX_TOTAL_CONNS) {
             set_sock_timeouts(cli, 2000, 2000);
             send_json(cli, 503, "Service Unavailable", "{\"error\":{\"message\":\"server_busy\"}}", 2);
             ird_close_sock(cli);

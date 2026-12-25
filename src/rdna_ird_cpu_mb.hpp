@@ -311,9 +311,9 @@ static inline void axpy64_avx512(float* __restrict__ out, const float* __restric
     _mm512_storeu_ps(out + 48, _mm512_fmadd_ps(vw, _mm512_loadu_ps(v + 48), _mm512_loadu_ps(out + 48)));
 }
 
-// High-precision AVX-512F GeGLU-erf (Abramowitz-Stegun 7.1.26 + Cody-Waite exp + VSCALEFPS, max erf err < 5e-7)
+// High-precision AVX-512F GeGLU-erf vector helper (Abramowitz-Stegun 7.1.26 + Cody-Waite exp + VSCALEFPS, max erf err < 5e-7)
 __attribute__((target("avx512f,fma")))
-static inline void geglu_erf_row_avx512(const float* __restrict__ row, float* __restrict__ dst, int ff_dim) {
+static inline __m512 geglu_erf_vec16_avx512(__m512 x, __m512 gate) {
     const __m512 v_inv_sqrt2 = _mm512_set1_ps(0.7071067811865475244f);
     const __m512 v_half      = _mm512_set1_ps(0.5f);
     const __m512 v_one       = _mm512_set1_ps(1.0f);
@@ -335,40 +335,43 @@ static inline void geglu_erf_row_avx512(const float* __restrict__ row, float* __
     const __m512i v_sign_m   = _mm512_set1_epi32(0x80000000);
     const __m512i v_abs_m    = _mm512_set1_epi32(0x7FFFFFFF);
 
+    __m512 z = _mm512_mul_ps(x, v_inv_sqrt2);
+    __m512i zi = _mm512_castps_si512(z);
+    __m512 sign = _mm512_castsi512_ps(_mm512_and_si512(zi, v_sign_m));
+    __m512 az   = _mm512_castsi512_ps(_mm512_and_si512(zi, v_abs_m));
+
+    __m512 t = _mm512_div_ps(v_one, _mm512_fmadd_ps(v_p, az, v_one));
+    __m512 poly = _mm512_fmadd_ps(v_a5, t, v_a4);
+    poly = _mm512_fmadd_ps(poly, t, v_a3);
+    poly = _mm512_fmadd_ps(poly, t, v_a2);
+    poly = _mm512_fmadd_ps(poly, t, v_a1);
+    poly = _mm512_mul_ps(poly, t);
+
+    __m512 y = _mm512_max_ps(_mm512_fnmadd_ps(az, az, _mm512_setzero_ps()), v_min_y);
+    __m512 kf = _mm512_roundscale_ps(_mm512_mul_ps(y, v_log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m512 r = _mm512_fnmadd_ps(kf, v_ln2_hi, y);
+    r = _mm512_fnmadd_ps(kf, v_ln2_lo, r);
+    __m512 ep = _mm512_fmadd_ps(v_c6, r, v_c5);
+    ep = _mm512_fmadd_ps(ep, r, v_c4);
+    ep = _mm512_fmadd_ps(ep, r, v_c3);
+    ep = _mm512_fmadd_ps(ep, r, v_c2);
+    ep = _mm512_fmadd_ps(ep, r, v_one);
+    ep = _mm512_fmadd_ps(ep, r, v_one);
+    __m512 exp_neg_z2 = _mm512_scalef_ps(ep, kf);
+
+    __m512 erf_abs = _mm512_fnmadd_ps(poly, exp_neg_z2, v_one);
+    __m512 erf_z   = _mm512_castsi512_ps(_mm512_xor_si512(_mm512_castps_si512(erf_abs), _mm512_castps_si512(sign)));
+    __m512 g = _mm512_mul_ps(_mm512_mul_ps(v_half, x), _mm512_add_ps(v_one, erf_z));
+    return _mm512_mul_ps(g, gate);
+}
+
+__attribute__((target("avx512f,fma")))
+static inline void geglu_erf_row_avx512(const float* __restrict__ row, float* __restrict__ dst, int ff_dim) {
     int c = 0;
     for (; c + 15 < ff_dim; c += 16) {
         __m512 x = _mm512_loadu_ps(row + c);
         __m512 gate = _mm512_loadu_ps(row + ff_dim + c);
-        __m512 z = _mm512_mul_ps(x, v_inv_sqrt2);
-        __m512i zi = _mm512_castps_si512(z);
-        __m512 sign = _mm512_castsi512_ps(_mm512_and_si512(zi, v_sign_m));
-        __m512 az   = _mm512_castsi512_ps(_mm512_and_si512(zi, v_abs_m));
-
-        // t = 1 / (1 + p * |z|)
-        __m512 t = _mm512_div_ps(v_one, _mm512_fmadd_ps(v_p, az, v_one));
-        __m512 poly = _mm512_fmadd_ps(v_a5, t, v_a4);
-        poly = _mm512_fmadd_ps(poly, t, v_a3);
-        poly = _mm512_fmadd_ps(poly, t, v_a2);
-        poly = _mm512_fmadd_ps(poly, t, v_a1);
-        poly = _mm512_mul_ps(poly, t);
-
-        // exp(-z^2) via Cody-Waite + degree-6 polynomial + native VSCALEFPS
-        __m512 y = _mm512_max_ps(_mm512_fnmadd_ps(az, az, _mm512_setzero_ps()), v_min_y);
-        __m512 kf = _mm512_roundscale_ps(_mm512_mul_ps(y, v_log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-        __m512 r = _mm512_fnmadd_ps(kf, v_ln2_hi, y);
-        r = _mm512_fnmadd_ps(kf, v_ln2_lo, r);
-        __m512 ep = _mm512_fmadd_ps(v_c6, r, v_c5);
-        ep = _mm512_fmadd_ps(ep, r, v_c4);
-        ep = _mm512_fmadd_ps(ep, r, v_c3);
-        ep = _mm512_fmadd_ps(ep, r, v_c2);
-        ep = _mm512_fmadd_ps(ep, r, v_one);
-        ep = _mm512_fmadd_ps(ep, r, v_one);
-        __m512 exp_neg_z2 = _mm512_scalef_ps(ep, kf);
-
-        __m512 erf_abs = _mm512_fnmadd_ps(poly, exp_neg_z2, v_one);
-        __m512 erf_z   = _mm512_castsi512_ps(_mm512_xor_si512(_mm512_castps_si512(erf_abs), _mm512_castps_si512(sign)));
-        __m512 g = _mm512_mul_ps(_mm512_mul_ps(v_half, x), _mm512_add_ps(v_one, erf_z));
-        _mm512_storeu_ps(dst + c, _mm512_mul_ps(g, gate));
+        _mm512_storeu_ps(dst + c, geglu_erf_vec16_avx512(x, gate));
     }
     for (; c < ff_dim; ++c) {
         float x = row[c];
@@ -466,7 +469,7 @@ static inline void axpy64_avx2(float* __restrict__ out, const float* __restrict_
 }
 
 __attribute__((target("avx2,fma")))
-static inline void geglu_erf_row_avx2(const float* __restrict__ row, float* __restrict__ dst, int ff_dim) {
+static inline __m256 geglu_erf_vec8_avx2(__m256 x, __m256 gate) {
     const __m256 v_inv_sqrt2 = _mm256_set1_ps(0.7071067811865475244f);
     const __m256 v_half      = _mm256_set1_ps(0.5f);
     const __m256 v_one       = _mm256_set1_ps(1.0f);
@@ -489,39 +492,44 @@ static inline void geglu_erf_row_avx2(const float* __restrict__ row, float* __re
     const __m256i v_abs_m    = _mm256_set1_epi32(0x7FFFFFFF);
     const __m256i v_bias     = _mm256_set1_epi32(127);
 
+    __m256 z = _mm256_mul_ps(x, v_inv_sqrt2);
+    __m256i zi = _mm256_castps_si256(z);
+    __m256 sign = _mm256_castsi256_ps(_mm256_and_si256(zi, v_sign_m));
+    __m256 az   = _mm256_castsi256_ps(_mm256_and_si256(zi, v_abs_m));
+
+    __m256 t = _mm256_div_ps(v_one, _mm256_fmadd_ps(v_p, az, v_one));
+    __m256 poly = _mm256_fmadd_ps(v_a5, t, v_a4);
+    poly = _mm256_fmadd_ps(poly, t, v_a3);
+    poly = _mm256_fmadd_ps(poly, t, v_a2);
+    poly = _mm256_fmadd_ps(poly, t, v_a1);
+    poly = _mm256_mul_ps(poly, t);
+
+    __m256 y = _mm256_max_ps(_mm256_fnmadd_ps(az, az, _mm256_setzero_ps()), v_min_y);
+    __m256 kf = _mm256_round_ps(_mm256_mul_ps(y, v_log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m256 r = _mm256_fnmadd_ps(kf, v_ln2_hi, y);
+    r = _mm256_fnmadd_ps(kf, v_ln2_lo, r);
+    __m256 ep = _mm256_fmadd_ps(v_c6, r, v_c5);
+    ep = _mm256_fmadd_ps(ep, r, v_c4);
+    ep = _mm256_fmadd_ps(ep, r, v_c3);
+    ep = _mm256_fmadd_ps(ep, r, v_c2);
+    ep = _mm256_fmadd_ps(ep, r, v_one);
+    ep = _mm256_fmadd_ps(ep, r, v_one);
+    __m256i pow2k = _mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(kf), v_bias), 23);
+    __m256 exp_neg_z2 = _mm256_mul_ps(ep, _mm256_castsi256_ps(pow2k));
+
+    __m256 erf_abs = _mm256_fnmadd_ps(poly, exp_neg_z2, v_one);
+    __m256 erf_z   = _mm256_castsi256_ps(_mm256_xor_si256(_mm256_castps_si256(erf_abs), _mm256_castps_si256(sign)));
+    __m256 g = _mm256_mul_ps(_mm256_mul_ps(v_half, x), _mm256_add_ps(v_one, erf_z));
+    return _mm256_mul_ps(g, gate);
+}
+
+__attribute__((target("avx2,fma")))
+static inline void geglu_erf_row_avx2(const float* __restrict__ row, float* __restrict__ dst, int ff_dim) {
     int c = 0;
     for (; c + 7 < ff_dim; c += 8) {
         __m256 x = _mm256_loadu_ps(row + c);
         __m256 gate = _mm256_loadu_ps(row + ff_dim + c);
-        __m256 z = _mm256_mul_ps(x, v_inv_sqrt2);
-        __m256i zi = _mm256_castps_si256(z);
-        __m256 sign = _mm256_castsi256_ps(_mm256_and_si256(zi, v_sign_m));
-        __m256 az   = _mm256_castsi256_ps(_mm256_and_si256(zi, v_abs_m));
-
-        __m256 t = _mm256_div_ps(v_one, _mm256_fmadd_ps(v_p, az, v_one));
-        __m256 poly = _mm256_fmadd_ps(v_a5, t, v_a4);
-        poly = _mm256_fmadd_ps(poly, t, v_a3);
-        poly = _mm256_fmadd_ps(poly, t, v_a2);
-        poly = _mm256_fmadd_ps(poly, t, v_a1);
-        poly = _mm256_mul_ps(poly, t);
-
-        __m256 y = _mm256_max_ps(_mm256_fnmadd_ps(az, az, _mm256_setzero_ps()), v_min_y);
-        __m256 kf = _mm256_round_ps(_mm256_mul_ps(y, v_log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-        __m256 r = _mm256_fnmadd_ps(kf, v_ln2_hi, y);
-        r = _mm256_fnmadd_ps(kf, v_ln2_lo, r);
-        __m256 ep = _mm256_fmadd_ps(v_c6, r, v_c5);
-        ep = _mm256_fmadd_ps(ep, r, v_c4);
-        ep = _mm256_fmadd_ps(ep, r, v_c3);
-        ep = _mm256_fmadd_ps(ep, r, v_c2);
-        ep = _mm256_fmadd_ps(ep, r, v_one);
-        ep = _mm256_fmadd_ps(ep, r, v_one);
-        __m256i pow2k = _mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(kf), v_bias), 23);
-        __m256 exp_neg_z2 = _mm256_mul_ps(ep, _mm256_castsi256_ps(pow2k));
-
-        __m256 erf_abs = _mm256_fnmadd_ps(poly, exp_neg_z2, v_one);
-        __m256 erf_z   = _mm256_castsi256_ps(_mm256_xor_si256(_mm256_castps_si256(erf_abs), _mm256_castps_si256(sign)));
-        __m256 g = _mm256_mul_ps(_mm256_mul_ps(v_half, x), _mm256_add_ps(v_one, erf_z));
-        _mm256_storeu_ps(dst + c, _mm256_mul_ps(g, gate));
+        _mm256_storeu_ps(dst + c, geglu_erf_vec8_avx2(x, gate));
     }
     for (; c < ff_dim; ++c) {
         float x = row[c];
@@ -813,7 +821,298 @@ inline void linear_f16_rows_avx2(
         }
     }
 }
+
+__attribute__((target("avx512f,fma")))
+static inline void wi_dot_4x4_avx512(
+        const float (* __restrict__ wf)[768],
+        const float* __restrict__ x0, const float* __restrict__ x1,
+        const float* __restrict__ x2, const float* __restrict__ x3,
+        int K, float out16[16]) {
+    __m512 a00 = _mm512_setzero_ps(), a01 = _mm512_setzero_ps(), a02 = _mm512_setzero_ps(), a03 = _mm512_setzero_ps();
+    __m512 a10 = _mm512_setzero_ps(), a11 = _mm512_setzero_ps(), a12 = _mm512_setzero_ps(), a13 = _mm512_setzero_ps();
+    __m512 a20 = _mm512_setzero_ps(), a21 = _mm512_setzero_ps(), a22 = _mm512_setzero_ps(), a23 = _mm512_setzero_ps();
+    __m512 a30 = _mm512_setzero_ps(), a31 = _mm512_setzero_ps(), a32 = _mm512_setzero_ps(), a33 = _mm512_setzero_ps();
+    for (int k = 0; k < K; k += 16) {
+        __m512 vw0 = _mm512_load_ps(&wf[0][k]);
+        __m512 vw1 = _mm512_load_ps(&wf[1][k]);
+        __m512 vw2 = _mm512_load_ps(&wf[2][k]);
+        __m512 vw3 = _mm512_load_ps(&wf[3][k]);
+
+        __m512 vx0 = _mm512_loadu_ps(x0 + k);
+        a00 = _mm512_fmadd_ps(vx0, vw0, a00); a01 = _mm512_fmadd_ps(vx0, vw1, a01);
+        a02 = _mm512_fmadd_ps(vx0, vw2, a02); a03 = _mm512_fmadd_ps(vx0, vw3, a03);
+
+        __m512 vx1 = _mm512_loadu_ps(x1 + k);
+        a10 = _mm512_fmadd_ps(vx1, vw0, a10); a11 = _mm512_fmadd_ps(vx1, vw1, a11);
+        a12 = _mm512_fmadd_ps(vx1, vw2, a12); a13 = _mm512_fmadd_ps(vx1, vw3, a13);
+
+        __m512 vx2 = _mm512_loadu_ps(x2 + k);
+        a20 = _mm512_fmadd_ps(vx2, vw0, a20); a21 = _mm512_fmadd_ps(vx2, vw1, a21);
+        a22 = _mm512_fmadd_ps(vx2, vw2, a22); a23 = _mm512_fmadd_ps(vx2, vw3, a23);
+
+        __m512 vx3 = _mm512_loadu_ps(x3 + k);
+        a30 = _mm512_fmadd_ps(vx3, vw0, a30); a31 = _mm512_fmadd_ps(vx3, vw1, a31);
+        a32 = _mm512_fmadd_ps(vx3, vw2, a32); a33 = _mm512_fmadd_ps(vx3, vw3, a33);
+    }
+    out16[ 0] = _mm512_reduce_add_ps(a00); out16[ 1] = _mm512_reduce_add_ps(a01);
+    out16[ 2] = _mm512_reduce_add_ps(a02); out16[ 3] = _mm512_reduce_add_ps(a03);
+    out16[ 4] = _mm512_reduce_add_ps(a10); out16[ 5] = _mm512_reduce_add_ps(a11);
+    out16[ 6] = _mm512_reduce_add_ps(a12); out16[ 7] = _mm512_reduce_add_ps(a13);
+    out16[ 8] = _mm512_reduce_add_ps(a20); out16[ 9] = _mm512_reduce_add_ps(a21);
+    out16[10] = _mm512_reduce_add_ps(a22); out16[11] = _mm512_reduce_add_ps(a23);
+    out16[12] = _mm512_reduce_add_ps(a30); out16[13] = _mm512_reduce_add_ps(a31);
+    out16[14] = _mm512_reduce_add_ps(a32); out16[15] = _mm512_reduce_add_ps(a33);
+}
+
+// Fused Wi [2*FF_DIM, K] + GeGLU-erf -> Y_act [M, FF_DIM] in AVX-512 registers!
+// Eliminates [M, 6144] h_wi_ intermediate traffic AND 25 thread-pool barriers per forward pass!
+// Requires K <= 768 and K % 16 == 0 (ModernBERT H_DIM = 768 -> fits completely in 24 KiB L1D!).
+__attribute__((target("avx512f,f16c,fma")))
+inline void linear_wi_geglu_f16_avx512(
+        const float* __restrict__ X,     // [M, K]
+        const uint16_t* __restrict__ W,  // [2*FF_DIM, K] FP16
+        float* __restrict__ Y_act,       // [M, FF_DIM]
+        int M, int FF_DIM, int K, int c_beg, int c_end) {
+    constexpr int MAX_K = 768;
+    alignas(64) float wf_in[4][MAX_K];
+    alignas(64) float wf_gt[4][MAX_K];
+    const uint16_t* W_gt = W + (size_t)FF_DIM * K;
+
+    int c = c_beg;
+    for (; c + 3 < c_end; c += 4) {
+        const uint16_t* wi0 = W + (size_t)(c + 0) * K;
+        const uint16_t* wi1 = W + (size_t)(c + 1) * K;
+        const uint16_t* wi2 = W + (size_t)(c + 2) * K;
+        const uint16_t* wi3 = W + (size_t)(c + 3) * K;
+        const uint16_t* wg0 = W_gt + (size_t)(c + 0) * K;
+        const uint16_t* wg1 = W_gt + (size_t)(c + 1) * K;
+        const uint16_t* wg2 = W_gt + (size_t)(c + 2) * K;
+        const uint16_t* wg3 = W_gt + (size_t)(c + 3) * K;
+        for (int k = 0; k < K; k += 16) {
+            _mm512_store_ps(&wf_in[0][k], _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(wi0 + k))));
+            _mm512_store_ps(&wf_in[1][k], _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(wi1 + k))));
+            _mm512_store_ps(&wf_in[2][k], _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(wi2 + k))));
+            _mm512_store_ps(&wf_in[3][k], _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(wi3 + k))));
+            _mm512_store_ps(&wf_gt[0][k], _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(wg0 + k))));
+            _mm512_store_ps(&wf_gt[1][k], _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(wg1 + k))));
+            _mm512_store_ps(&wf_gt[2][k], _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(wg2 + k))));
+            _mm512_store_ps(&wf_gt[3][k], _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(wg3 + k))));
+        }
+
+        int m = 0;
+        alignas(64) float in16[16], gt16[16], res16[16];
+        for (; m + 3 < M; m += 4) {
+            const float* x0 = X + (size_t)(m + 0) * K;
+            const float* x1 = X + (size_t)(m + 1) * K;
+            const float* x2 = X + (size_t)(m + 2) * K;
+            const float* x3 = X + (size_t)(m + 3) * K;
+            wi_dot_4x4_avx512(wf_in, x0, x1, x2, x3, K, in16);
+            wi_dot_4x4_avx512(wf_gt, x0, x1, x2, x3, K, gt16);
+            _mm512_store_ps(res16, geglu_erf_vec16_avx512(_mm512_load_ps(in16), _mm512_load_ps(gt16)));
+            _mm_storeu_ps(Y_act + (size_t)(m + 0) * FF_DIM + c, _mm_load_ps(res16 + 0));
+            _mm_storeu_ps(Y_act + (size_t)(m + 1) * FF_DIM + c, _mm_load_ps(res16 + 4));
+            _mm_storeu_ps(Y_act + (size_t)(m + 2) * FF_DIM + c, _mm_load_ps(res16 + 8));
+            _mm_storeu_ps(Y_act + (size_t)(m + 3) * FF_DIM + c, _mm_load_ps(res16 + 12));
+        }
+        if (m < M) {
+            int rem = M - m; // 1..3
+            std::memset(in16, 0, sizeof(in16));
+            std::memset(gt16, 0, sizeof(gt16));
+            for (int r = 0; r < rem; ++r) {
+                const float* xm = X + (size_t)(m + r) * K;
+                __m512 ai0 = _mm512_setzero_ps(), ai1 = _mm512_setzero_ps(), ai2 = _mm512_setzero_ps(), ai3 = _mm512_setzero_ps();
+                __m512 ag0 = _mm512_setzero_ps(), ag1 = _mm512_setzero_ps(), ag2 = _mm512_setzero_ps(), ag3 = _mm512_setzero_ps();
+                for (int k = 0; k < K; k += 16) {
+                    __m512 vx = _mm512_loadu_ps(xm + k);
+                    ai0 = _mm512_fmadd_ps(vx, _mm512_load_ps(&wf_in[0][k]), ai0);
+                    ai1 = _mm512_fmadd_ps(vx, _mm512_load_ps(&wf_in[1][k]), ai1);
+                    ai2 = _mm512_fmadd_ps(vx, _mm512_load_ps(&wf_in[2][k]), ai2);
+                    ai3 = _mm512_fmadd_ps(vx, _mm512_load_ps(&wf_in[3][k]), ai3);
+                    ag0 = _mm512_fmadd_ps(vx, _mm512_load_ps(&wf_gt[0][k]), ag0);
+                    ag1 = _mm512_fmadd_ps(vx, _mm512_load_ps(&wf_gt[1][k]), ag1);
+                    ag2 = _mm512_fmadd_ps(vx, _mm512_load_ps(&wf_gt[2][k]), ag2);
+                    ag3 = _mm512_fmadd_ps(vx, _mm512_load_ps(&wf_gt[3][k]), ag3);
+                }
+                in16[r * 4 + 0] = _mm512_reduce_add_ps(ai0); in16[r * 4 + 1] = _mm512_reduce_add_ps(ai1);
+                in16[r * 4 + 2] = _mm512_reduce_add_ps(ai2); in16[r * 4 + 3] = _mm512_reduce_add_ps(ai3);
+                gt16[r * 4 + 0] = _mm512_reduce_add_ps(ag0); gt16[r * 4 + 1] = _mm512_reduce_add_ps(ag1);
+                gt16[r * 4 + 2] = _mm512_reduce_add_ps(ag2); gt16[r * 4 + 3] = _mm512_reduce_add_ps(ag3);
+            }
+            _mm512_store_ps(res16, geglu_erf_vec16_avx512(_mm512_load_ps(in16), _mm512_load_ps(gt16)));
+            for (int r = 0; r < rem; ++r) {
+                _mm_storeu_ps(Y_act + (size_t)(m + r) * FF_DIM + c, _mm_load_ps(res16 + r * 4));
+            }
+        }
+    }
+    for (; c < c_end; ++c) {
+        const uint16_t* wi = W + (size_t)c * K;
+        const uint16_t* wg = W_gt + (size_t)c * K;
+        for (int m = 0; m < M; ++m) {
+            const float* xm = X + (size_t)m * K;
+            __m512 ai = _mm512_setzero_ps(), ag = _mm512_setzero_ps();
+            for (int k = 0; k < K; k += 16) {
+                __m512 vx = _mm512_loadu_ps(xm + k);
+                ai = _mm512_fmadd_ps(vx, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(wi + k))), ai);
+                ag = _mm512_fmadd_ps(vx, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*)(wg + k))), ag);
+            }
+            float xv = _mm512_reduce_add_ps(ai);
+            float gv = _mm512_reduce_add_ps(ag);
+            Y_act[(size_t)m * FF_DIM + c] = 0.5f * xv * (1.0f + std::erff(xv * 0.7071067811865475244f)) * gv;
+        }
+    }
+}
+
+__attribute__((target("avx2,fma")))
+static inline void wi_dot_2x4_avx2(
+        const float (* __restrict__ wf)[768],
+        const float* __restrict__ x0, const float* __restrict__ x1,
+        int K, float out8[8]) {
+    __m256 a00 = _mm256_setzero_ps(), a01 = _mm256_setzero_ps(), a02 = _mm256_setzero_ps(), a03 = _mm256_setzero_ps();
+    __m256 a10 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps(), a12 = _mm256_setzero_ps(), a13 = _mm256_setzero_ps();
+    for (int k = 0; k < K; k += 8) {
+        __m256 vw0 = _mm256_load_ps(&wf[0][k]);
+        __m256 vw1 = _mm256_load_ps(&wf[1][k]);
+        __m256 vw2 = _mm256_load_ps(&wf[2][k]);
+        __m256 vw3 = _mm256_load_ps(&wf[3][k]);
+        __m256 vx0 = _mm256_loadu_ps(x0 + k);
+        a00 = _mm256_fmadd_ps(vx0, vw0, a00); a01 = _mm256_fmadd_ps(vx0, vw1, a01);
+        a02 = _mm256_fmadd_ps(vx0, vw2, a02); a03 = _mm256_fmadd_ps(vx0, vw3, a03);
+        __m256 vx1 = _mm256_loadu_ps(x1 + k);
+        a10 = _mm256_fmadd_ps(vx1, vw0, a10); a11 = _mm256_fmadd_ps(vx1, vw1, a11);
+        a12 = _mm256_fmadd_ps(vx1, vw2, a12); a13 = _mm256_fmadd_ps(vx1, vw3, a13);
+    }
+    out8[0] = hsum8_avx2(a00); out8[1] = hsum8_avx2(a01); out8[2] = hsum8_avx2(a02); out8[3] = hsum8_avx2(a03);
+    out8[4] = hsum8_avx2(a10); out8[5] = hsum8_avx2(a11); out8[6] = hsum8_avx2(a12); out8[7] = hsum8_avx2(a13);
+}
+
+__attribute__((target("avx2,f16c,fma")))
+inline void linear_wi_geglu_f16_avx2(
+        const float* __restrict__ X,
+        const uint16_t* __restrict__ W,
+        float* __restrict__ Y_act,
+        int M, int FF_DIM, int K, int c_beg, int c_end) {
+    constexpr int MAX_K = 768;
+    alignas(32) float wf_in[4][MAX_K];
+    alignas(32) float wf_gt[4][MAX_K];
+    const uint16_t* W_gt = W + (size_t)FF_DIM * K;
+
+    int c = c_beg;
+    for (; c + 3 < c_end; c += 4) {
+        const uint16_t* wi0 = W + (size_t)(c + 0) * K;
+        const uint16_t* wi1 = W + (size_t)(c + 1) * K;
+        const uint16_t* wi2 = W + (size_t)(c + 2) * K;
+        const uint16_t* wi3 = W + (size_t)(c + 3) * K;
+        const uint16_t* wg0 = W_gt + (size_t)(c + 0) * K;
+        const uint16_t* wg1 = W_gt + (size_t)(c + 1) * K;
+        const uint16_t* wg2 = W_gt + (size_t)(c + 2) * K;
+        const uint16_t* wg3 = W_gt + (size_t)(c + 3) * K;
+        for (int k = 0; k < K; k += 8) {
+            _mm256_store_ps(&wf_in[0][k], _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(wi0 + k))));
+            _mm256_store_ps(&wf_in[1][k], _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(wi1 + k))));
+            _mm256_store_ps(&wf_in[2][k], _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(wi2 + k))));
+            _mm256_store_ps(&wf_in[3][k], _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(wi3 + k))));
+            _mm256_store_ps(&wf_gt[0][k], _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(wg0 + k))));
+            _mm256_store_ps(&wf_gt[1][k], _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(wg1 + k))));
+            _mm256_store_ps(&wf_gt[2][k], _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(wg2 + k))));
+            _mm256_store_ps(&wf_gt[3][k], _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(wg3 + k))));
+        }
+
+        int m = 0;
+        alignas(32) float in8[8], gt8[8], res8[8];
+        for (; m + 1 < M; m += 2) {
+            const float* x0 = X + (size_t)(m + 0) * K;
+            const float* x1 = X + (size_t)(m + 1) * K;
+            wi_dot_2x4_avx2(wf_in, x0, x1, K, in8);
+            wi_dot_2x4_avx2(wf_gt, x0, x1, K, gt8);
+            _mm256_store_ps(res8, geglu_erf_vec8_avx2(_mm256_load_ps(in8), _mm256_load_ps(gt8)));
+            _mm_storeu_ps(Y_act + (size_t)(m + 0) * FF_DIM + c, _mm_load_ps(res8 + 0));
+            _mm_storeu_ps(Y_act + (size_t)(m + 1) * FF_DIM + c, _mm_load_ps(res8 + 4));
+        }
+        if (m < M) {
+            const float* xm = X + (size_t)m * K;
+            std::memset(in8, 0, sizeof(in8));
+            std::memset(gt8, 0, sizeof(gt8));
+            __m256 ai0 = _mm256_setzero_ps(), ai1 = _mm256_setzero_ps(), ai2 = _mm256_setzero_ps(), ai3 = _mm256_setzero_ps();
+            __m256 ag0 = _mm256_setzero_ps(), ag1 = _mm256_setzero_ps(), ag2 = _mm256_setzero_ps(), ag3 = _mm256_setzero_ps();
+            for (int k = 0; k < K; k += 8) {
+                __m256 vx = _mm256_loadu_ps(xm + k);
+                ai0 = _mm256_fmadd_ps(vx, _mm256_load_ps(&wf_in[0][k]), ai0);
+                ai1 = _mm256_fmadd_ps(vx, _mm256_load_ps(&wf_in[1][k]), ai1);
+                ai2 = _mm256_fmadd_ps(vx, _mm256_load_ps(&wf_in[2][k]), ai2);
+                ai3 = _mm256_fmadd_ps(vx, _mm256_load_ps(&wf_in[3][k]), ai3);
+                ag0 = _mm256_fmadd_ps(vx, _mm256_load_ps(&wf_gt[0][k]), ag0);
+                ag1 = _mm256_fmadd_ps(vx, _mm256_load_ps(&wf_gt[1][k]), ag1);
+                ag2 = _mm256_fmadd_ps(vx, _mm256_load_ps(&wf_gt[2][k]), ag2);
+                ag3 = _mm256_fmadd_ps(vx, _mm256_load_ps(&wf_gt[3][k]), ag3);
+            }
+            in8[0] = hsum8_avx2(ai0); in8[1] = hsum8_avx2(ai1); in8[2] = hsum8_avx2(ai2); in8[3] = hsum8_avx2(ai3);
+            gt8[0] = hsum8_avx2(ag0); gt8[1] = hsum8_avx2(ag1); gt8[2] = hsum8_avx2(ag2); gt8[3] = hsum8_avx2(ag3);
+            _mm256_store_ps(res8, geglu_erf_vec8_avx2(_mm256_load_ps(in8), _mm256_load_ps(gt8)));
+            _mm_storeu_ps(Y_act + (size_t)m * FF_DIM + c, _mm_load_ps(res8 + 0));
+        }
+    }
+    for (; c < c_end; ++c) {
+        const uint16_t* wi = W + (size_t)c * K;
+        const uint16_t* wg = W_gt + (size_t)c * K;
+        for (int m = 0; m < M; ++m) {
+            const float* xm = X + (size_t)m * K;
+            __m256 ai = _mm256_setzero_ps(), ag = _mm256_setzero_ps();
+            for (int k = 0; k < K; k += 8) {
+                __m256 vx = _mm256_loadu_ps(xm + k);
+                ai = _mm256_fmadd_ps(vx, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(wi + k))), ai);
+                ag = _mm256_fmadd_ps(vx, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(wg + k))), ag);
+            }
+            float xv = hsum8_avx2(ai);
+            float gv = hsum8_avx2(ag);
+            Y_act[(size_t)m * FF_DIM + c] = 0.5f * xv * (1.0f + std::erff(xv * 0.7071067811865475244f)) * gv;
+        }
+    }
+}
 #endif
+
+inline void linear_wi_geglu_f16_scalar(
+        const float* __restrict__ X,
+        const uint16_t* __restrict__ W,
+        float* __restrict__ Y_act,
+        int M, int FF_DIM, int K, int c_beg, int c_end) {
+    constexpr float INV_SQRT2 = 0.7071067811865475244f;
+    const uint16_t* W_gt = W + (size_t)FF_DIM * K;
+    for (int c = c_beg; c < c_end; ++c) {
+        const uint16_t* wi = W + (size_t)c * K;
+        const uint16_t* wg = W_gt + (size_t)c * K;
+        for (int m = 0; m < M; ++m) {
+            const float* xm = X + (size_t)m * K;
+            float si = 0.0f, sg = 0.0f;
+            for (int k = 0; k < K; ++k) {
+                si += xm[k] * fp16_to_f32_scalar(wi[k]);
+                sg += xm[k] * fp16_to_f32_scalar(wg[k]);
+            }
+            Y_act[(size_t)m * FF_DIM + c] = 0.5f * si * (1.0f + std::erff(si * INV_SQRT2)) * sg;
+        }
+    }
+}
+
+inline void linear_wi_geglu_f32_scalar(
+        const float* __restrict__ X,
+        const float* __restrict__ W,
+        float* __restrict__ Y_act,
+        int M, int FF_DIM, int K, int c_beg, int c_end) {
+    constexpr float INV_SQRT2 = 0.7071067811865475244f;
+    const float* W_gt = W + (size_t)FF_DIM * K;
+    for (int c = c_beg; c < c_end; ++c) {
+        const float* wi = W + (size_t)c * K;
+        const float* wg = W_gt + (size_t)c * K;
+        for (int m = 0; m < M; ++m) {
+            const float* xm = X + (size_t)m * K;
+            float si = 0.0f, sg = 0.0f;
+            for (int k = 0; k < K; ++k) {
+                si += xm[k] * wi[k];
+                sg += xm[k] * wg[k];
+            }
+            Y_act[(size_t)m * FF_DIM + c] = 0.5f * si * (1.0f + std::erff(si * INV_SQRT2)) * sg;
+        }
+    }
+}
 
 inline void linear_f16_rows_scalar(
         const float* __restrict__ X,
@@ -898,6 +1197,34 @@ public:
                 linear_f16_rows_scalar(X, wp, Y, M, N, K, n0, n1, beta);
             } else {
                 linear_f32_rows_scalar(X, W.f32(), Y, M, N, K, n0, n1, beta);
+            }
+        });
+    }
+
+    void linear_wi_geglu_parallel(
+            const float* X, const GpuTensor& Wi, float* Y_act,
+            int M, int FF_DIM, int K) {
+        int c_blocks = (FF_DIM + 3) / 4;
+        IsaLevel cur_isa = isa_;
+        pool_.parallel_for(c_blocks, [&](int, int b0, int b1) {
+            int c0 = b0 * 4;
+            int c1 = std::min(FF_DIM, b1 * 4);
+            if (c0 >= c1) return;
+            if (Wi.is_f16()) {
+                const uint16_t* wp = reinterpret_cast<const uint16_t*>(Wi.ptr);
+#if IRD_CPU_X86
+                if (cur_isa == IsaLevel::Avx512 && K <= 768 && (K & 15) == 0) {
+                    linear_wi_geglu_f16_avx512(X, wp, Y_act, M, FF_DIM, K, c0, c1);
+                    return;
+                }
+                if (cur_isa == IsaLevel::Avx2 && K <= 768 && (K & 7) == 0) {
+                    linear_wi_geglu_f16_avx2(X, wp, Y_act, M, FF_DIM, K, c0, c1);
+                    return;
+                }
+#endif
+                linear_wi_geglu_f16_scalar(X, wp, Y_act, M, FF_DIM, K, c0, c1);
+            } else {
+                linear_wi_geglu_f32_scalar(X, Wi.f32(), Y_act, M, FF_DIM, K, c0, c1);
             }
         });
     }
@@ -988,13 +1315,12 @@ public:
                 throw std::runtime_error("CpuModernBertEngine: token ID out of vocab range");
         }
 
-        // Reusable scratch buffers
+        // Reusable scratch buffers (no h_wi_ needed: Wi + GeGLU-erf is fused in SIMD registers!)
         h_norm_.resize((size_t)M * H_DIM);
         h_qkv_.resize((size_t)M * 3 * H_DIM);
         h_Q_.resize((size_t)M * H_DIM);
         h_K_.resize((size_t)M * H_DIM);
         h_V_.resize((size_t)M * H_DIM);
-        h_wi_.resize((size_t)M * 2 * FF_DIM);
         h_act_.resize((size_t)M * FF_DIM);
 
         // 1. Parallel + SIMD Embedding lookup + emb_norm
@@ -1163,32 +1489,9 @@ public:
             // Output proj + residual: out_cat += h_norm_ @ Wo^T
             linear_parallel(h_norm_.data(), *L.Wo, out_cat.data(), M, H_DIM, H_DIM, 1.0f);
 
-            // MLP: LayerNorm -> Wi (768 -> 6144) -> GeGLU-erf (AVX-512 + AVX2 vectorized!) -> Wo (3072 -> 768) + residual
+            // MLP: LayerNorm -> Fused Wi (768 -> 6144) + GeGLU-erf (in SIMD registers, 0 h_wi_ traffic, -25 barriers!) -> Wo (3072 -> 768) + residual
             layernorm_nobias(out_cat.data(), L.mlp_norm->f32(), h_norm_.data(), M, H_DIM, EPS);
-            linear_parallel(h_norm_.data(), *L.Wi, h_wi_.data(), M, 2 * FF_DIM, H_DIM, 0.0f);
-
-            pool_.parallel_for(M, [&](int, int r0, int r1) {
-                constexpr float INV_SQRT2 = 0.7071067811865475244f;
-                for (int r = r0; r < r1; ++r) {
-                    const float* row = h_wi_.data() + (size_t)r * (2 * FF_DIM);
-                    float* dst = h_act_.data() + (size_t)r * FF_DIM;
-#if IRD_CPU_X86
-                    if (isa == IsaLevel::Avx512) {
-                        geglu_erf_row_avx512(row, dst, FF_DIM);
-                        continue;
-                    }
-                    if (isa == IsaLevel::Avx2) {
-                        geglu_erf_row_avx2(row, dst, FF_DIM);
-                        continue;
-                    }
-#endif
-                    for (int c = 0; c < FF_DIM; ++c) {
-                        float x = row[c];
-                        float g = 0.5f * x * (1.0f + std::erff(x * INV_SQRT2));
-                        dst[c] = g * row[FF_DIM + c];
-                    }
-                }
-            });
+            linear_wi_geglu_parallel(h_norm_.data(), *L.Wi, h_act_.data(), M, FF_DIM, H_DIM);
 
             linear_parallel(h_act_.data(), *L.mlp_Wo, out_cat.data(), M, H_DIM, FF_DIM, 1.0f);
         }
@@ -1207,7 +1510,7 @@ private:
     mutable std::mutex forward_mtx_;
     IsaLevel isa_ = IsaLevel::Scalar;
     ThreadPool pool_;
-    std::vector<float> h_norm_, h_qkv_, h_Q_, h_K_, h_V_, h_wi_, h_act_;
+    std::vector<float> h_norm_, h_qkv_, h_Q_, h_K_, h_V_, h_act_;
     std::vector<float> cos_full_, sin_full_, cos_loc_, sin_loc_;
     int rope_cached_S_ = 0;
     std::vector<std::vector<float>> worker_scores_;

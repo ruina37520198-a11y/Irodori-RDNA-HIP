@@ -52,26 +52,39 @@ static double get_rss_mib() {
 }
 
 template <typename T>
-static std::vector<T> read_bin(const std::string& path) {
+static std::vector<T> read_bin(const std::string& path, size_t max_bytes = 64u * 1024u * 1024u) {
     std::ifstream f(utf8_to_fs_path(path), std::ios::binary | std::ios::ate);
     if (!f) throw std::runtime_error("Cannot open binary file: " + path);
-    size_t bytes = (size_t)f.tellg();
+    std::streampos pos = f.tellg();
+    if (pos < 0) throw std::runtime_error("Cannot determine binary file size: " + path);
+    uint64_t bytes = (uint64_t)pos;
+    if (max_bytes > 0 && bytes > (uint64_t)max_bytes) {
+        throw std::runtime_error("Binary file exceeds size limit: " + path);
+    }
     f.seekg(0);
-    std::vector<T> v(bytes / sizeof(T));
-    f.read(reinterpret_cast<char*>(v.data()), (std::streamsize)bytes);
+    std::vector<T> v((size_t)(bytes / sizeof(T)));
+    if (!v.empty()) {
+        f.read(reinterpret_cast<char*>(v.data()), (std::streamsize)(v.size() * sizeof(T)));
+        if (!f) throw std::runtime_error("Failed reading binary file: " + path);
+    }
     return v;
 }
 
 struct ParityMetrics {
-    double snr_db = 0.0;
-    double max_abs = 0.0;
+    bool   valid   = false;
+    double snr_db  = -std::numeric_limits<double>::infinity();
+    double max_abs = std::numeric_limits<double>::infinity();
     double cos_sim = 0.0;
 };
 
-static ParityMetrics calc_parity(const float* got, const float* ref, size_t n) {
+static ParityMetrics calc_parity(const std::vector<float>& got, const std::vector<float>& ref) {
+    ParityMetrics m;
+    if (got.empty() || got.size() != ref.size()) return m;
     double sig = 0.0, err = 0.0, dot = 0.0, ng = 0.0, nr = 0.0, mx = 0.0;
-    for (size_t i = 0; i < n; ++i) {
-        double g = got[i], r = ref[i], d = g - r;
+    for (size_t i = 0; i < got.size(); ++i) {
+        float gf = got[i], rf = ref[i];
+        if (!std::isfinite(gf) || !std::isfinite(rf)) return m;
+        double g = (double)gf, r = (double)rf, d = g - r;
         sig += r * r;
         err += d * d;
         dot += g * r;
@@ -79,7 +92,8 @@ static ParityMetrics calc_parity(const float* got, const float* ref, size_t n) {
         nr  += r * r;
         mx   = std::max(mx, std::abs(d));
     }
-    ParityMetrics m;
+    if (!std::isfinite(sig) || !std::isfinite(err) || !std::isfinite(mx)) return m;
+    m.valid   = true;
     m.snr_db  = (err > 1e-20) ? (10.0 * std::log10((sig + 1e-20) / err)) : 120.0;
     m.max_abs = mx;
     m.cos_sim = (ng > 0.0 && nr > 0.0) ? (dot / (std::sqrt(ng) * std::sqrt(nr))) : 0.0;
@@ -147,8 +161,14 @@ struct IrodoriCpuEngine {
     std::list<CaptionCacheEntry> voice_cap_lru;
     static constexpr size_t MAX_SPK_LRU = 4;
     static constexpr size_t MAX_CAP_LRU = 8;
+    // Post-tokenization sequence & context caps (prevent quadratic attention OOM/DoS)
+    static constexpr int MAX_TEXT_TOKENS         = 1024;
+    static constexpr int MAX_CAPTION_TOKENS      = 512;
+    static constexpr int MAX_SPEAKER_TOKENS      = 512;
+    static constexpr int MAX_COMBINED_CTX_TOKENS = 2048;
 
     std::string default_ref_key;
+    bool default_ref_is_latent = false;
     float max_ref_sec = 30.0f;
     MeanFlowDitCpu::ContextKV cached_ctx;
     std::mutex synth_mtx;
@@ -221,7 +241,14 @@ struct IrodoriCpuEngine {
         double t0 = now_ms();
         if (is_latent || (resolved.size() >= 4 && resolved.compare(resolved.size() - 4, 4, ".f32") == 0)) {
             auto ref_lat = read_bin<float>(resolved);
+            if (ref_lat.empty() || (ref_lat.size() % 32) != 0) {
+                throw std::invalid_argument("invalid_reference_latent");
+            }
             int T_lat = (int)(ref_lat.size() / 32);
+            int spk_toks = (T_lat + 3) / 4 + 1;
+            if (spk_toks > MAX_SPEAKER_TOKENS) {
+                throw std::invalid_argument("reference_too_long");
+            }
             entry.len = spk_enc.forward(ops, ref_lat.data(), T_lat, true, entry.state);
             std::printf("[REF] Latent %s (%d frames) -> spk=%d tokens (%.1f ms)\n",
                         resolved.c_str(), T_lat, entry.len, now_ms() - t0);
@@ -232,6 +259,9 @@ struct IrodoriCpuEngine {
             normalize_lufs_bs1770(wav, 48000, -16.0f);
             int T_lat = 0;
             auto ref_lat = dac_enc.encode_48k(ops, wav, T_lat);
+            if (((T_lat + 3) / 4 + 1) > MAX_SPEAKER_TOKENS) {
+                throw std::invalid_argument("reference_too_long");
+            }
             double t1 = now_ms();
             entry.len = spk_enc.forward(ops, ref_lat.data(), T_lat, true, entry.state);
             double t2 = now_ms();
@@ -247,12 +277,14 @@ struct IrodoriCpuEngine {
         std::lock_guard<std::mutex> lk(synth_mtx);
         (void)get_or_load_speaker_locked(wav_path, false);
         default_ref_key = wav_path;
+        default_ref_is_latent = false;
     }
 
     void set_reference_latent(const std::string& lat_path) {
         std::lock_guard<std::mutex> lk(synth_mtx);
         (void)get_or_load_speaker_locked(lat_path, true);
         default_ref_key = lat_path;
+        default_ref_is_latent = true;
     }
 
     const CaptionCacheEntry* encode_caption_cached_locked(
@@ -267,6 +299,9 @@ struct IrodoriCpuEngine {
         CaptionCacheEntry e;
         e.key = cap;
         auto ids = tokenizer.encode(cap, true);
+        if ((int)ids.size() > MAX_CAPTION_TOKENS) {
+            throw std::invalid_argument("caption_too_long");
+        }
         e.len = (int)ids.size();
         std::vector<float> mb;
         cap_mb.forward(ops, ids, mb);
@@ -301,8 +336,12 @@ struct IrodoriCpuEngine {
                            int forced_frames = 0, const float* external_noise = nullptr,
                            bool apply_trim = true, bool apply_limiter = true,
                            const std::string& voice_key = "", const std::string& voice_cap = "",
-                           int output_sr = 0, const std::string& decoder_req = "") {
+                           int output_sr = 0, const std::string& decoder_req = "",
+                           bool strict_voice_whitelist = false) {
         std::lock_guard<std::mutex> lk(synth_mtx);
+        if (steps < 1 || steps > 64) {
+            throw std::invalid_argument("invalid_steps");
+        }
         SynthResult res;
         DecoderChoice dec_sel = resolve_decoder(decoder_req);
         int native_sr = (dec_sel == DecoderChoice::Dacvae48k) ? 48000 : 24000;
@@ -310,20 +349,34 @@ struct IrodoriCpuEngine {
         res.sample_rate  = (output_sr == 24000 || output_sr == 48000) ? output_sr : native_sr;
         double t_start = now_ms();
 
-        // 0. Resolve speaker (default or dynamic voice override via LRU cache)
-        const std::string& ref_sel = !voice_key.empty() ? voice_key : default_ref_key;
+        // 0. Resolve speaker (default/none or voice preset; HTTP enforces strict whitelist!)
+        std::string vlow = voice_key;
+        for (char& ch : vlow) if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
         const SpeakerCacheEntry* spk_e = nullptr;
-        if (!ref_sel.empty() && ref_sel != "none" && ref_sel != "default") {
-            spk_e = get_or_load_speaker_locked(ref_sel, false);
-        } else if (!default_ref_key.empty() && ref_sel != "none") {
-            spk_e = get_or_load_speaker_locked(default_ref_key, false);
+        if (voice_key.empty() || vlow == "default") {
+            if (!default_ref_key.empty()) {
+                spk_e = get_or_load_speaker_locked(default_ref_key, default_ref_is_latent);
+            }
+        } else if (vlow == "none") {
+            spk_e = nullptr;
+        } else if (strict_voice_whitelist) {
+            auto pit = voice_presets.find(voice_key);
+            if (pit == voice_presets.end()) {
+                throw std::invalid_argument("unknown_voice");
+            }
+            spk_e = get_or_load_speaker_locked(pit->second, false);
+        } else {
+            spk_e = get_or_load_speaker_locked(voice_key, false);
         }
 
-        // 1. Normalize & Tokenize
+        // 1. Normalize & Tokenize (enforce post-tokenization sequence limits!)
         double t0 = now_ms();
         std::string norm_text = ird_tok::normalize_text(raw_text, true);
         auto text_ids = tokenizer.encode(norm_text, true);
         int St = (int)text_ids.size();
+        if (St <= 0 || St > MAX_TEXT_TOKENS) {
+            throw std::invalid_argument("text_too_long");
+        }
         res.tok_ms = now_ms() - t0;
 
         // 2. Encode text (+ cached style & voice captions!)
@@ -336,6 +389,12 @@ struct IrodoriCpuEngine {
         const CaptionCacheEntry* voice_e = has_voice_proj
             ? encode_caption_cached_locked(voice_cap, voice_proj, voice_cap_lru)
             : nullptr;
+        const int Ss_tok  = spk_e   ? spk_e->len   : 0;
+        const int Sst_tok = style_e ? style_e->len : 0;
+        const int Svc_tok = voice_e ? voice_e->len : 0;
+        if (St + Ss_tok + Svc_tok + Sst_tok > MAX_COMBINED_CTX_TOKENS) {
+            throw std::invalid_argument("context_too_long");
+        }
         res.enc_ms = now_ms() - t0;
 
         // 3. Duration Predictor
@@ -376,7 +435,7 @@ struct IrodoriCpuEngine {
         dit.sample_euler(ops, noise_ptr, res.target_frames, steps, cached_ctx, lat_out);
         res.dit_ms = now_ms() - t0;
 
-        // 6. Tail trim + selected 100% FP32 Decoder (fast24k OR dacvae48k) + optional SR conversion
+        // 6. Tail trim (pre-truncate to kept + rf_pad!) + selected 100% FP32 Decoder + optional SR conversion
         t0 = now_ms();
         int kept = res.target_frames;
         if (apply_trim) {
@@ -384,19 +443,24 @@ struct IrodoriCpuEngine {
             if (flat > 0 && flat < kept) kept = flat;
         }
         res.kept_frames = kept;
+        const int rf_pad = (dec_sel == DecoderChoice::Dacvae48k)
+            ? DacvaeDecoder48kCpu::RF_PAD
+            : LfmFastDecoderCpu::RF_PAD; // 10 for dacvae48k, 36 for fast24k!
+        const int dec_frames = std::min(res.target_frames, kept + rf_pad);
         std::vector<float> wav_native;
         if (dec_sel == DecoderChoice::Dacvae48k) {
-            dac_dec48.decode(ops, lat_out.data(), res.target_frames, wav_native);
-            if (kept < res.target_frames) {
+            dac_dec48.decode(ops, lat_out.data(), dec_frames, wav_native);
+            if (kept < dec_frames) {
                 wav_native.resize((size_t)kept * DacvaeDecoder48kCpu::HOP_LENGTH);
             }
         } else {
-            lfm_dec.decode(ops, lat_out.data(), res.target_frames, wav_native);
-            if (kept < res.target_frames) {
+            lfm_dec.decode(ops, lat_out.data(), dec_frames, wav_native);
+            if (kept < dec_frames) {
                 wav_native.resize((size_t)kept * LfmFastDecoderCpu::SPF);
             }
         }
-        if (res.sample_rate != native_sr) {
+        const bool resampled = (res.sample_rate != native_sr);
+        if (resampled) {
             res.wav_out = resample_sinc(wav_native, native_sr, res.sample_rate);
         } else {
             res.wav_out.swap(wav_native);
@@ -404,7 +468,9 @@ struct IrodoriCpuEngine {
         float pk = 0.0f;
         for (float v : res.wav_out) pk = std::max(pk, std::abs(v));
         res.raw_peak = pk;
-        if (apply_limiter && dec_sel == DecoderChoice::Fast24k) soft_clip_limiter(res.wav_out, 0.95f);
+        if (apply_limiter && (dec_sel == DecoderChoice::Fast24k || resampled || res.raw_peak > 0.999f)) {
+            soft_clip_limiter(res.wav_out, 0.95f);
+        }
         res.dec_ms = now_ms() - t0;
         res.total_ms = now_ms() - t_start;
         return res;
@@ -421,9 +487,16 @@ struct IrodoriCpuEngine {
         auto g_noise  = read_bin<float>(gold_dir + "/case01_init_noise.f32");
         auto g_v0     = read_bin<float>(gold_dir + "/case01_dit_v0.f32");
         auto g_lat    = read_bin<float>(gold_dir + "/case01_dit_latent.f32");
-        auto g_wav    = read_bin<float>(gold_dir + "/case01_lfm_wav_raw.f32");
 
         int St = (int)g_ids.size();
+        if (St <= 0 || g_reflat.empty() || (g_reflat.size() % 32) != 0 ||
+            g_spk.empty() || (g_spk.size() % 768) != 0 ||
+            g_noise.empty() || (g_noise.size() % 32) != 0 ||
+            g_mb.size() != (size_t)St * 768 || g_txt.size() != (size_t)St * 512 ||
+            g_v0.size() != g_noise.size() || g_lat.size() != g_noise.size()) {
+            std::fprintf(stderr, "[GOLD ERROR] Invalid or mismatched gold tensor sizes in %s\n", gold_dir.c_str());
+            return 1;
+        }
         int T_ref = (int)(g_reflat.size() / 32);
         int Ss = (int)(g_spk.size() / 768);
         int S_lat = (int)(g_noise.size() / 32);
@@ -433,21 +506,29 @@ struct IrodoriCpuEngine {
         bool tok_ok = (got_ids == g_ids);
         std::printf("[0. Tokenizer]    len=%zu vs gold=%zu -> %s\n", got_ids.size(), g_ids.size(), tok_ok ? "EXACT MATCH" : "MISMATCH!");
 
+        bool enc_ok = true;
         if (!ref_wav.empty()) {
-            double t0 = now_ms();
-            int sr = 0;
-            auto w = load_wav_mono(ref_wav, sr, max_ref_sec);
-            if (sr != 48000) w = resample_sinc(w, sr, 48000);
-            normalize_lufs_bs1770(w, 48000, -16.0f);
-            int got_T = 0;
-            auto got_lat = dac_enc.encode_48k(ops, w, got_T);
-            double dt = now_ms() - t0;
-            if (got_T == T_ref) {
-                auto pm = calc_parity(got_lat.data(), g_reflat.data(), g_reflat.size());
-                std::printf("[1. DACVAE Enc]   T=%d | SNR=%6.2f dB | max=%.5f | cos=%.6f | %.1f ms\n",
-                            got_T, pm.snr_db, pm.max_abs, pm.cos_sim, dt);
+            if (!dac_enc.bound) {
+                std::fprintf(stderr, "[GOLD ERROR] --ref-wav provided, but loaded .ilfm codec has no DACVAE encoder\n");
+                enc_ok = false;
             } else {
-                std::printf("[1. DACVAE Enc]   T=%d vs gold=%d | %.1f ms\n", got_T, T_ref, dt);
+                double t0 = now_ms();
+                int sr = 0;
+                auto w = load_wav_mono(ref_wav, sr, max_ref_sec);
+                if (sr != 48000) w = resample_sinc(w, sr, 48000);
+                normalize_lufs_bs1770(w, 48000, -16.0f);
+                int got_T = 0;
+                auto got_lat = dac_enc.encode_48k(ops, w, got_T);
+                double dt = now_ms() - t0;
+                auto pm = calc_parity(got_lat, g_reflat);
+                if (got_T == T_ref && pm.valid) {
+                    std::printf("[1. DACVAE Enc]   T=%d | SNR=%6.2f dB | max=%.5f | cos=%.6f | %.1f ms\n",
+                                got_T, pm.snr_db, pm.max_abs, pm.cos_sim, dt);
+                } else {
+                    std::printf("[1. DACVAE Enc]   FAILED (T=%d vs gold=%d, valid=%d) | %.1f ms\n",
+                                got_T, T_ref, pm.valid ? 1 : 0, dt);
+                    enc_ok = false;
+                }
             }
         }
 
@@ -455,31 +536,32 @@ struct IrodoriCpuEngine {
         std::vector<float> got_mb;
         text_mb.forward(ops, g_ids, got_mb);
         double t_mb = now_ms() - t0;
-        auto pm_mb = calc_parity(got_mb.data(), g_mb.data(), g_mb.size());
-        std::printf("[2. ModernBERT]   SNR=%6.2f dB | max=%.5f | cos=%.6f | %.1f ms\n",
-                    pm_mb.snr_db, pm_mb.max_abs, pm_mb.cos_sim, t_mb);
+        auto pm_mb = calc_parity(got_mb, g_mb);
+        std::printf("[2. ModernBERT]   valid=%d | SNR=%6.2f dB | max=%.5f | cos=%.6f | %.1f ms\n",
+                    pm_mb.valid ? 1 : 0, pm_mb.snr_db, pm_mb.max_abs, pm_mb.cos_sim, t_mb);
 
         t0 = now_ms();
         std::vector<float> got_txt;
         text_proj.forward(ops, got_mb.data(), St, got_txt);
         double t_tp = now_ms() - t0;
-        auto pm_txt = calc_parity(got_txt.data(), g_txt.data(), g_txt.size());
-        std::printf("[3. TextProj]     SNR=%6.2f dB | max=%.5f | cos=%.6f | %.1f ms\n",
-                    pm_txt.snr_db, pm_txt.max_abs, pm_txt.cos_sim, t_tp);
+        auto pm_txt = calc_parity(got_txt, g_txt);
+        std::printf("[3. TextProj]     valid=%d | SNR=%6.2f dB | max=%.5f | cos=%.6f | %.1f ms\n",
+                    pm_txt.valid ? 1 : 0, pm_txt.snr_db, pm_txt.max_abs, pm_txt.cos_sim, t_tp);
 
         t0 = now_ms();
         std::vector<float> got_spk;
         int got_ss = spk_enc.forward(ops, g_reflat.data(), T_ref, true, got_spk);
         double t_spk = now_ms() - t0;
-        auto pm_spk = calc_parity(got_spk.data(), g_spk.data(), g_spk.size());
-        std::printf("[4. SpeakerEnc]   Ss=%d (gold=%d) | SNR=%6.2f dB | max=%.5f | cos=%.6f | %.1f ms\n",
-                    got_ss, Ss, pm_spk.snr_db, pm_spk.max_abs, pm_spk.cos_sim, t_spk);
+        auto pm_spk = calc_parity(got_spk, g_spk);
+        std::printf("[4. SpeakerEnc]   Ss=%d (gold=%d) | valid=%d | SNR=%6.2f dB | max=%.5f | cos=%.6f | %.1f ms\n",
+                    got_ss, Ss, pm_spk.valid ? 1 : 0, pm_spk.snr_db, pm_spk.max_abs, pm_spk.cos_sim, t_spk);
 
         t0 = now_ms();
         float pred_f = dur_pred.predict_frames(ops, g_ids, got_txt.data(), got_spk.data(), nullptr, nullptr);
         double t_dur = now_ms() - t0;
+        bool dur_ok = std::isfinite(pred_f) && pred_f > 0.0f;
         std::printf("[5. DurationPred] pred=%.2f frames (round=%d vs gold=%d) | %.1f ms\n",
-                    pred_f, (int)std::lrintf(pred_f), S_lat, t_dur);
+                    pred_f, dur_ok ? (int)std::lrintf(pred_f) : -1, S_lat, t_dur);
 
         t0 = now_ms();
         MeanFlowDitCpu::ContextKV ctx;
@@ -491,29 +573,58 @@ struct IrodoriCpuEngine {
         dit.sample_euler(ops, g_noise.data(), S_lat, 4, ctx, got_lat, &got_v0);
         double t_dit = now_ms() - t0;
 
-        auto pm_v0  = calc_parity(got_v0.data(),  g_v0.data(),  g_v0.size());
-        auto pm_lat = calc_parity(got_lat.data(), g_lat.data(), g_lat.size());
-        std::printf("[6a. DiT Step0 v] SNR=%6.2f dB | max=%.5f | cos=%.6f\n", pm_v0.snr_db, pm_v0.max_abs, pm_v0.cos_sim);
-        std::printf("[6b. DiT 4-Step]  SNR=%6.2f dB | max=%.5f | cos=%.6f | ctx=%.1f ms + dit4=%.1f ms\n",
-                    pm_lat.snr_db, pm_lat.max_abs, pm_lat.cos_sim, t_ctx, t_dit);
+        auto pm_v0  = calc_parity(got_v0,  g_v0);
+        auto pm_lat = calc_parity(got_lat, g_lat);
+        std::printf("[6a. DiT Step0 v] valid=%d | SNR=%6.2f dB | max=%.5f | cos=%.6f\n",
+                    pm_v0.valid ? 1 : 0, pm_v0.snr_db, pm_v0.max_abs, pm_v0.cos_sim);
+        std::printf("[6b. DiT 4-Step]  valid=%d | SNR=%6.2f dB | max=%.5f | cos=%.6f | ctx=%.1f ms + dit4=%.1f ms\n",
+                    pm_lat.valid ? 1 : 0, pm_lat.snr_db, pm_lat.max_abs, pm_lat.cos_sim, t_ctx, t_dit);
 
-        t0 = now_ms();
-        std::vector<float> got_wav_gold;
-        lfm_dec.decode(ops, g_lat.data(), S_lat, got_wav_gold);
-        double t_dec_gold = now_ms() - t0;
-        auto pm_dec = calc_parity(got_wav_gold.data(), g_wav.data(), std::min(got_wav_gold.size(), g_wav.size()));
-        std::printf("[7a. LFM Dec(G)]  SNR=%6.2f dB | max=%.6f | cos=%.7f | %.1f ms (%.2fs audio!)\n",
-                    pm_dec.snr_db, pm_dec.max_abs, pm_dec.cos_sim, t_dec_gold, (double)got_wav_gold.size() / 24000.0);
+        bool lfm_ok = true;
+        bool lfm_ran = false;
+        double t_dec_e2e = 0.0;
+        std::vector<float> e2e_wav_out;
+        int e2e_sr = 24000;
 
-        t0 = now_ms();
-        std::vector<float> got_wav_e2e;
-        lfm_dec.decode(ops, got_lat.data(), S_lat, got_wav_e2e);
-        double t_dec_e2e = now_ms() - t0;
-        auto pm_e2e = calc_parity(got_wav_e2e.data(), g_wav.data(), std::min(got_wav_e2e.size(), g_wav.size()));
-        std::printf("[7b. E2E Audio]   SNR=%6.2f dB | max=%.5f | cos=%.6f | dec=%.1f ms\n",
-                    pm_e2e.snr_db, pm_e2e.max_abs, pm_e2e.cos_sim, t_dec_e2e);
+        if (has_fast24k) {
+            std::string g24_path = gold_dir + "/case01_lfm_wav_raw.f32";
+            if (!std::filesystem::exists(utf8_to_fs_path(g24_path))) {
+                std::fprintf(stderr, "[GOLD ERROR] Missing required LFM gold file: %s\n", g24_path.c_str());
+                lfm_ok = false;
+            } else {
+                auto g_wav = read_bin<float>(g24_path);
+                if (g_wav.empty()) {
+                    std::fprintf(stderr, "[GOLD ERROR] Empty LFM gold file: %s\n", g24_path.c_str());
+                    lfm_ok = false;
+                } else {
+                    t0 = now_ms();
+                    std::vector<float> got_wav_gold;
+                    lfm_dec.decode(ops, g_lat.data(), S_lat, got_wav_gold);
+                    double t_dec_gold = now_ms() - t0;
+                    auto pm_dec = calc_parity(got_wav_gold, g_wav);
+                    std::printf("[7a. LFM Dec(G)]  valid=%d | SNR=%6.2f dB | max=%.6f | cos=%.7f | %.1f ms (%.2fs audio!)\n",
+                                pm_dec.valid ? 1 : 0, pm_dec.snr_db, pm_dec.max_abs, pm_dec.cos_sim, t_dec_gold, (double)got_wav_gold.size() / 24000.0);
+
+                    t0 = now_ms();
+                    std::vector<float> got_wav_e2e;
+                    lfm_dec.decode(ops, got_lat.data(), S_lat, got_wav_e2e);
+                    t_dec_e2e = now_ms() - t0;
+                    auto pm_e2e = calc_parity(got_wav_e2e, g_wav);
+                    std::printf("[7b. E2E Audio]   valid=%d | SNR=%6.2f dB | max=%.5f | cos=%.6f | dec=%.1f ms\n",
+                                pm_e2e.valid ? 1 : 0, pm_e2e.snr_db, pm_e2e.max_abs, pm_e2e.cos_sim, t_dec_e2e);
+
+                    lfm_ran = true;
+                    lfm_ok = (pm_dec.valid && pm_e2e.valid && pm_dec.snr_db > 70.0);
+                    e2e_wav_out = std::move(got_wav_e2e);
+                    e2e_sr = 24000;
+                }
+            }
+        } else {
+            std::printf("[7a. LFM Dec(G)]  SKIPPED (loaded .ilfm codec has no fast24k decoder)\n");
+        }
 
         bool dac48_ok = true;
+        bool dac48_ran = false;
         if (has_dacvae48k) {
             std::string g48_path = gold_dir + "/case01_dacvae48k_wav_raw.f32";
             if (std::filesystem::exists(utf8_to_fs_path(g48_path))) {
@@ -522,27 +633,52 @@ struct IrodoriCpuEngine {
                 std::vector<float> got_wav48;
                 dac_dec48.decode(ops, g_lat.data(), S_lat, got_wav48);
                 double t_dec48 = now_ms() - t0;
-                auto pm_d48 = calc_parity(got_wav48.data(), g_wav48.data(), std::min(got_wav48.size(), g_wav48.size()));
-                std::printf("[7c. DACVAE48(G)] SNR=%6.2f dB | max=%.6f | cos=%.7f | %.1f ms (%.2fs@48k!)\n",
-                            pm_d48.snr_db, pm_d48.max_abs, pm_d48.cos_sim, t_dec48, (double)got_wav48.size() / 48000.0);
-                dac48_ok = (pm_d48.snr_db > 90.0);
+                auto pm_d48 = calc_parity(got_wav48, g_wav48);
+                std::printf("[7c. DACVAE48(G)] valid=%d | SNR=%6.2f dB | max=%.6f | cos=%.7f | %.1f ms (%.2fs@48k!)\n",
+                            pm_d48.valid ? 1 : 0, pm_d48.snr_db, pm_d48.max_abs, pm_d48.cos_sim, t_dec48, (double)got_wav48.size() / 48000.0);
+                dac48_ran = true;
+                dac48_ok = (pm_d48.valid && pm_d48.snr_db > 90.0);
+                if (!has_fast24k) {
+                    t0 = now_ms();
+                    std::vector<float> got_wav48_e2e;
+                    dac_dec48.decode(ops, got_lat.data(), S_lat, got_wav48_e2e);
+                    t_dec_e2e = now_ms() - t0;
+                    auto pm_d48_e2e = calc_parity(got_wav48_e2e, g_wav48);
+                    std::printf("[7d. E2E Audio48] valid=%d | SNR=%6.2f dB | max=%.5f | cos=%.6f | dec=%.1f ms\n",
+                                pm_d48_e2e.valid ? 1 : 0, pm_d48_e2e.snr_db, pm_d48_e2e.max_abs, pm_d48_e2e.cos_sim, t_dec_e2e);
+                    dac48_ok = (dac48_ok && pm_d48_e2e.valid);
+                    e2e_wav_out = std::move(got_wav48_e2e);
+                    e2e_sr = 48000;
+                }
+            } else if (!has_fast24k) {
+                std::fprintf(stderr, "[GOLD ERROR] Missing required DACVAE 48k gold file for dacvae48k-only codec: %s\n", g48_path.c_str());
+                dac48_ok = false;
             }
+        }
+        bool any_dec_verified = (lfm_ran || dac48_ran);
+        if (!any_dec_verified) {
+            std::fprintf(stderr, "[GOLD ERROR] No decoder gold verification ran for loaded .ilfm codec\n");
         }
 
         double steady_total = t_mb + t_tp + t_dur + t_ctx + t_dit + t_dec_e2e;
-        double audio_sec = (double)got_wav_e2e.size() / 24000.0;
-        std::printf("[SUMMARY] ISA=%s Cached-Spk E2E (%.2fs): enc=%.1f + dur=%.1f + ctx=%.1f + dit4=%.1f + dec=%.1f = %.1f ms (RTF=%.4f, %.1fx RT) | RSS=%.1f MiB\n",
-                    ops.K->name, audio_sec, t_mb + t_tp, t_dur, t_ctx, t_dit, t_dec_e2e,
-                    steady_total, (steady_total / 1000.0) / audio_sec, audio_sec / (steady_total / 1000.0), get_rss_mib());
+        double audio_sec = (double)e2e_wav_out.size() / (double)e2e_sr;
+        std::printf("[SUMMARY] ISA=%s Cached-Spk E2E (%.2fs@%dHz): enc=%.1f + dur=%.1f + ctx=%.1f + dit4=%.1f + dec=%.1f = %.1f ms (RTF=%.4f, %.1fx RT) | RSS=%.1f MiB\n",
+                    ops.K->name, audio_sec, e2e_sr, t_mb + t_tp, t_dur, t_ctx, t_dit, t_dec_e2e,
+                    steady_total, (steady_total / 1000.0) / std::max(audio_sec, 1e-9),
+                    audio_sec / std::max(steady_total / 1000.0, 1e-9), get_rss_mib());
 
-        if (!out_wav.empty()) {
-            soft_clip_limiter(got_wav_e2e, 0.95f);
-            write_wav_pcm16(out_wav, got_wav_e2e.data(), got_wav_e2e.size(), 24000);
+        if (!out_wav.empty() && !e2e_wav_out.empty()) {
+            soft_clip_limiter(e2e_wav_out, 0.95f);
+            write_wav_pcm16(out_wav, e2e_wav_out.data(), e2e_wav_out.size(), e2e_sr);
             std::printf("[SAVED] %s\n", out_wav.c_str());
         }
         double min_lat_snr = (model_store.quant_mode == 0) ? 18.0 : 15.0;
         double min_v0_snr  = (model_store.quant_mode == 0) ? 24.0 : 20.0;
-        return (tok_ok && pm_dec.snr_db > 70.0 && dac48_ok && pm_v0.snr_db > min_v0_snr && pm_lat.snr_db > min_lat_snr) ? 0 : 1;
+        return (tok_ok && enc_ok && dur_ok && any_dec_verified &&
+                pm_mb.valid && pm_txt.valid && pm_spk.valid &&
+                lfm_ok && dac48_ok &&
+                pm_v0.valid && pm_lat.valid &&
+                pm_v0.snr_db > min_v0_snr && pm_lat.snr_db > min_lat_snr) ? 0 : 1;
     }
 };
 
@@ -556,10 +692,7 @@ int main(int argc, char** argv) {
         if (wargv && wargc > 0) {
             args_utf8.reserve((size_t)wargc);
             for (int i = 0; i < wargc; ++i) {
-                int ulen = WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, nullptr, 0, nullptr, nullptr);
-                std::string s((size_t)std::max(0, ulen - 1), '\0');
-                if (ulen > 1) WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, s.data(), ulen - 1, nullptr, nullptr);
-                args_utf8.push_back(std::move(s));
+                args_utf8.push_back(wide_to_utf8(wargv[i]));
             }
             LocalFree(wargv);
         } else
@@ -761,7 +894,8 @@ int main(int argc, char** argv) {
                     auto r = eng.synthesize(
                         req.input, req.style, use_steps, use_seed, use_dscale,
                         use_frames, nullptr, req.trim_tail, true,
-                        req.voice, req.voice_caption, use_sr, use_dec);
+                        req.voice, req.voice_caption, use_sr, use_dec,
+                        /*strict_voice_whitelist=*/true);
 
                     resp.extra_headers = "X-Audio-Sample-Rate: " + std::to_string(r.sample_rate) + "\r\n"
                                        + "X-Irodori-Decoder: " + std::string(decoder_name(r.used_decoder)) + "\r\n";
@@ -779,13 +913,21 @@ int main(int argc, char** argv) {
                     std::fflush(stdout);
                 } catch (const std::invalid_argument& e) {
                     resp.status = 400;
-                    resp.error = e.what();
-                    std::fprintf(stderr, "[API 400] %s\n", e.what());
+                    std::string em = e.what();
+                    if (em == "unknown_voice" || em == "text_too_long" || em == "caption_too_long" ||
+                        em == "context_too_long" || em == "reference_too_long" || em == "invalid_steps") {
+                        resp.error = em;
+                    } else if (em.find("not present") != std::string::npos) {
+                        resp.error = "decoder_unavailable";
+                    } else {
+                        resp.error = "invalid_request";
+                    }
+                    std::fprintf(stderr, "[API 400] %s\n", resp.error.c_str());
                     std::fflush(stderr);
-                } catch (const std::exception& e) {
+                } catch (const std::exception&) {
                     resp.status = 500;
-                    resp.error = e.what();
-                    std::fprintf(stderr, "[API 500] %s\n", e.what());
+                    resp.error = "synthesis_failed";
+                    std::fprintf(stderr, "[API 500] synthesis_failed\n");
                     std::fflush(stderr);
                 }
                 return resp;
